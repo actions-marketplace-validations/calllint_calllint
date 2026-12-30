@@ -1,27 +1,27 @@
 {
   "schema": "calllint.agent-adoption-contract.v1",
   "contract": {
-    "contractDigest": "sha256:93f0f46276ca7b346d1077205d18796e532818b7035181c067cc232b2cda4b0e",
-    "generatedAt": "2026-08-17T01:39:50.172Z",
+    "contractDigest": "sha256:6d1828a77d2953cc3be0d43a3ecf70526b4d8b55faeaa2e8577d86276afea175",
+    "generatedAt": "2026-11-02T01:27:20.000Z",
     "expiresAt": null,
     "generatorVersion": "0.1.0",
-    "snapshotDigest": "sha256:dd2a7d61fe610f3e1563a61d15b2b01a3a5d0f2fb8ed2d44a35d6ac1e427942a"
+    "snapshotDigest": "sha256:88a1d340b6b950849ecfad2693745c54117dea1bf388f28c8b7a89d2deab198d"
   },
   "subject": {
     "canonicalName": "mcp-registry/io.github.calllint-calllint",
     "canonicalSlug": "mcp-registry/io.github.calllint-calllint",
     "packageType": "npm",
     "packageName": "calllint-mcp",
-    "version": "0.2.0",
-    "artifactDigest": "sha256:23327771ad88957d59c5e72011d84504c7a737a297560277f358d12b8bd3a98b",
-    "sourceLocator": "npm:calllint-mcp@0.2.0"
+    "version": "0.2.1",
+    "artifactDigest": "sha256:7dc2296d435233cfb9d01146c7654b070c1a3a9f1a82ed9d0b3c52773d2f0be4",
+    "sourceLocator": "npm:calllint-mcp@0.2.1"
   },
   "publicObservation": {
     "verdict": "SAFE",
     "publicLabel": "No blockers observed",
     "reasonCodes": [],
     "evidenceLevel": "E2",
-    "evidenceDigest": "sha256:38cec50881ca48787407d5f0e2cff956864214bc497e8eb7bb48ba44d593b63b",
+    "evidenceDigest": "sha256:4decdd32f2f7e01d08e2303f2bdf3926a09d22c7517f9000c1c44fa8b4b5410b",
     "completeness": "complete"
   },
   "authorityDelta": {
@@ -39,8 +39,8 @@
     ]
   },
   "trustedSources": {
-    "registrySnapshotDigest": "sha256:dd2a7d61fe610f3e1563a61d15b2b01a3a5d0f2fb8ed2d44a35d6ac1e427942a",
-    "evidenceDigest": "sha256:38cec50881ca48787407d5f0e2cff956864214bc497e8eb7bb48ba44d593b63b",
+    "registrySnapshotDigest": "sha256:88a1d340b6b950849ecfad2693745c54117dea1bf388f28c8b7a89d2deab198d",
+    "evidenceDigest": "sha256:4decdd32f2f7e01d08e2303f2bdf3926a09d22c7517f9000c1c44fa8b4b5410b",
     "engineVersion": "0.1.0"
   },
   "untrustedPublisherContent": {
@@ -52,9 +52,9 @@
     "tool": "calllint_prepare_safe_install",
     "arguments": {
       "canonicalName": "mcp-registry/io.github.calllint-calllint",
-      "expectedVersion": "0.2.0",
-      "expectedArtifactDigest": "sha256:23327771ad88957d59c5e72011d84504c7a737a297560277f358d12b8bd3a98b",
-      "expectedContractDigest": "sha256:93f0f46276ca7b346d1077205d18796e532818b7035181c067cc232b2cda4b0e",
+      "expectedVersion": "0.2.1",
+      "expectedArtifactDigest": "sha256:7dc2296d435233cfb9d01146c7654b070c1a3a9f1a82ed9d0b3c52773d2f0be4",
+      "expectedContractDigest": "sha256:6d1828a77d2953cc3be0d43a3ecf70526b4d8b55faeaa2e8577d86276afea175",
       "host": null
     }
   },

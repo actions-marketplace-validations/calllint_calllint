@@ -70,30 +70,106 @@ for (const line of agentTypeLines) {
   }
 }
 
-// Extract bootstrapped extractors from bootstrap.ts
-const extractorMatches = bootstrapContent.matchAll(/registry\.register\(new (\w+)Extractor\(\)\)/g)
+/*
+ * Extract bootstrapped extractors from bootstrap.ts.
+ *
+ * WHY THE CLASS NAME IS NOT READ AS THE AGENT TYPE. Class name and agent type do not
+ * share one rule: `WorkBuddyExtractor` is `workbuddy` (no hyphen) while
+ * `ClaudeCodeExtractor` is `claude-code` (hyphenated), so no mechanical de-camel-casing
+ * derives both. This used to be bridged by a hand-written `classToAgentType` table, which
+ * failed in the two ways a hand-copied list always fails:
+ *
+ *   - It omitted `Kiro`, `GeminiCli` and `Codex`. All three ARE registered in bootstrap,
+ *     but absent from the table they never entered `bootstrappedExtractors`, so HD-01's
+ *     "extractor registered" arm silently could not see them.
+ *   - It spelled one key `OpenCode` while the class is `OpencodeExtractor` (lowercase c).
+ *     That entry could never match anything. It went unnoticed only because opencode was
+ *     not NATIVE at the time, so the arm it disabled was never reached.
+ *
+ * Both are the same fault as the defect this gate exists to catch: a hand-maintained list
+ * standing in for a fact. So the type is now read from where the product itself declares
+ * it — the `agentType` field on each extractor class — and the class-name → file mapping
+ * comes from bootstrap's own import statements. Nothing is transcribed.
+ */
 const bootstrappedExtractors = new Set()
 
-// Manual mapping for multi-word class names
-const classToAgentType = {
-  "Cursor": "cursor",
-  "ClaudeCode": "claude-code",
-  "ClaudeDesktop": "claude-desktop",
-  "WorkBuddy": "workbuddy",
-  "VSCode": "vscode",
-  "Windsurf": "windsurf",
-  "QwenCode": "qwen-code",
-  "Cline": "cline",
-  "OpenClaw": "openclaw",
-  "OpenCode": "opencode",
+/*
+ * Scan CODE ONLY — comments are not registrations.
+ *
+ * Found by negative control: commenting out `registry.register(new KiroExtractor())` left
+ * this gate green, because a bare `matchAll` over the raw file text matches the call
+ * inside `// registry.register(...)` just as happily. A disabled extractor would have kept
+ * satisfying HD-01 for a host still marked NATIVE — the gate would have been blind to
+ * exactly the removal it exists to catch.
+ *
+ * Block comments go first (docblocks here contain `https://` URLs, which would otherwise
+ * be truncated mid-comment and leave a stray close-comment fragment), then line comments.
+ * No import path or string literal in this file contains a double slash, so cutting at it
+ * is safe for both scans below.
+ */
+const bootstrapCode = bootstrapContent
+  .replace(/\/\*[\s\S]*?\*\//g, "")
+  .split("\n")
+  .map((line) => {
+    const i = line.indexOf("//")
+    return i === -1 ? line : line.slice(0, i)
+  })
+  .join("\n")
+
+const importedFrom = new Map()
+for (const m of bootstrapCode.matchAll(
+  /import\s*\{\s*(\w+Extractor)\s*\}\s*from\s*"\.\/extractors\/([\w.-]+)\.js"/g,
+)) {
+  importedFrom.set(m[1], m[2])
 }
 
-for (const match of extractorMatches) {
-  const className = match[1]
-  const agentType = classToAgentType[className]
-  if (agentType) {
-    bootstrappedExtractors.add(agentType)
+const registeredClasses = [
+  ...bootstrapCode.matchAll(/registry\.register\(new (\w+Extractor)\(\)\)/g),
+].map((m) => m[1])
+
+if (registeredClasses.length === 0) {
+  fail(
+    "Could not parse any registry.register(new XExtractor()) call out of bootstrap.ts. " +
+      "HD-01's extractor arm compares against this set, so an empty parse would make it vacuous.",
+  )
+  process.exit(1)
+}
+
+for (const className of registeredClasses) {
+  const file = importedFrom.get(className)
+  if (!file) {
+    fail(
+      `${className} is registered in bootstrap.ts but has no matching import there, so its ` +
+        `agentType cannot be read. HD-01 would silently stop checking this extractor.`,
+    )
+    continue
   }
+  const srcPath = path.join(repoRoot, "packages/discovery/src/extractors", `${file}.ts`)
+  if (!fs.existsSync(srcPath)) {
+    fail(`${className} imports ./extractors/${file}.js but ${file}.ts does not exist`)
+    continue
+  }
+  const src = fs.readFileSync(srcPath, "utf8")
+  const declared = src.match(/readonly\s+agentType\s*:\s*AgentType\s*=\s*"([^"]+)"/)
+  if (!declared) {
+    fail(
+      `${file}.ts declares no \`readonly agentType: AgentType = "..."\`, so the gate cannot ` +
+        `tell which agent it serves. HD-01 needs this to be readable, not inferred.`,
+    )
+    continue
+  }
+  bootstrappedExtractors.add(declared[1])
+}
+
+/*
+ * Anti-vacuity floor. Every extractor above must have yielded a type; if parsing silently
+ * degraded, the set shrinks and HD-01 stops failing rather than starts.
+ */
+if (bootstrappedExtractors.size !== registeredClasses.length) {
+  fail(
+    `Parsed ${bootstrappedExtractors.size} agent types from ${registeredClasses.length} ` +
+      `registered extractors. Every registration must resolve to exactly one declared type.`,
+  )
 }
 
 console.log("\n=== Harness Distribution Truth Gate ===\n")
@@ -282,8 +358,9 @@ assertCohortShape(hosts)
  *
  * It also covers a gap the schema structurally cannot. A schema can require that `liveUrl`
  * is PRESENT and well-formed; it cannot require that the URL is the channel's own listing,
- * and nothing here fetches it (new18 §22 keeps this repo's watchers GET-only and this gate
- * offline entirely). So the `liveUrl` arm is checked for shape and for pointing at the
+ * and nothing here fetches it (new18 §86/§87 keep this repo's watchers from writing outward
+ * and this gate offline entirely; §22 was a miscitation, corrected 2026-08-25). So the
+ * `liveUrl` arm is checked for shape and for pointing at the
  * channel's own official host, which is the strongest offline statement available.
  *
  * MEASURED HOLE THIS CLOSES (2026-08-23). Flipping cursor/cursor-plugin from AUDIT_REQUIRED
@@ -357,7 +434,12 @@ assertCohortShape(hosts)
     for (const c of available) {
       const hasUpstream = typeof c.upstream === "string" && c.upstream.length > 0
       const hasLive = typeof c.liveUrl === "string" && c.liveUrl.startsWith("https://")
-      if (!hasUpstream && !hasLive) {
+      // The third arm (ADR 0007): a reproducible local install, for a channel with no shelf to
+      // point liveUrl at and the wrong subject for the upstream arm. Presence of the block is
+      // NOT the check — the probe file must exist on disk, below. Accepting the block alone
+      // would make this arm the one thing the other two are not: assertable for free.
+      const hasEvidence = c.evidence?.class === "localReproducibleInstall"
+      if (!hasUpstream && !hasLive && !hasEvidence) {
         unbacked++
         fail(
           `${c.host}/${c.kind}: state is AVAILABLE but records no evidence. AVAILABLE means ` +
@@ -367,6 +449,30 @@ assertCohortShape(hosts)
             `AUDIT_REQUIRED is the honest state; if submission is impossible, BLOCKED with a blocker.`,
         )
         continue
+      }
+      // What makes the evidence arm falsifiable: the named probe must be on disk. The record
+      // says "a third party can re-run this"; if the script is gone, that sentence is false and
+      // the AVAILABLE behind it is unbacked. Without this, the arm would be satisfied by prose
+      // — the guard-blind-to-its-subject shape this repo keeps re-finding.
+      if (hasEvidence) {
+        const probeRel = typeof c.evidence.probe === "string" ? c.evidence.probe : ""
+        if (!probeRel || !fs.existsSync(path.join(repoRoot, probeRel))) {
+          unbacked++
+          fail(
+            `${c.host}/${c.kind}: evidence names probe "${probeRel || "(missing)"}" which is not ` +
+              `on disk. ADR 0007's whole claim is that the install is REPRODUCIBLE, which is ` +
+              `false the moment the script is gone — so this is an unbacked AVAILABLE, not a ` +
+              `stale path. Restore the probe, or move the channel back to AUDIT_REQUIRED.`,
+          )
+        }
+        if (hasLive) {
+          unbacked++
+          fail(
+            `${c.host}/${c.kind}: carries BOTH evidence and liveUrl. ADR 0007 admits the local-act ` +
+              `arm only where no shelf exists; where one does, a missing liveUrl is a missing ` +
+              `submission and the local act must not stand in for it.`,
+          )
+        }
       }
       // The liveUrl arm, tightened as far as an offline gate can: a listing URL that points
       // at neither the channel's officialSource nor the host's own vendor surfaces is not
@@ -403,10 +509,12 @@ assertCohortShape(hosts)
       const byArm = {
         upstream: available.filter((c) => typeof c.upstream === "string").length,
         liveUrl: available.filter((c) => typeof c.liveUrl === "string" && c.liveUrl).length,
+        evidence: available.filter((c) => c.evidence?.class === "localReproducibleInstall").length,
       }
       pass(
         `${available.length}/${channels.length} channels are AVAILABLE, each with evidence ` +
-          `(${byArm.upstream} via upstream registry record, ${byArm.liveUrl} via liveUrl); ` +
+          `(${byArm.upstream} via upstream registry record, ${byArm.liveUrl} via liveUrl, ` +
+          `${byArm.evidence} via reproducible local install [ADR 0007]); ` +
           `no liveUrl recorded outside AVAILABLE`,
       )
     }
@@ -669,6 +777,239 @@ assertCohortShape(hosts)
           `real past day and none under READY_NOT_SUBMITTED; ${withUrl.length} channel(s) carry ` +
           `a submissionUrl and all of them record a date`,
       )
+    }
+  }
+}
+
+/*
+ * HD-10: a channel with a recorded submission must not be presented as an action to take.
+ *
+ * WHAT THIS CAUGHT, AND WHY HD-08 DID NOT. `claude-code/claude-plugin` carries
+ * `submission.date: 2026-07-20` and the install lines have been live in the README since
+ * `5bed4b6`. HD-08 checked that date's shape and tense and passed — correctly, it is a real
+ * past day under a legal state. `CHANNEL-COUNTS.md`, generated from the same SSOT, filed the
+ * row under "submitted, listing not yet verified" and excluded it from the actionable set —
+ * also correct. And `ROI.md` still ranked it **#1**, with `HUMAN-STEPS.md` heading it "the one
+ * to do first".
+ *
+ * So every machine-checked surface agreed, and the two pages a human actually opens told them
+ * to redo a completed external submission. ADR 0002's rule ("a recorded submission date ends
+ * actionability regardless of `state`") was written down and enforced on the generated
+ * projection only. The hand-maintained pages were outside every gate.
+ *
+ * WHY A GATE RATHER THAN A GENERATED PAGE. These two files are judgment — an ROI ordering and
+ * per-channel prose no generator can write. They should stay hand-maintained. What must not
+ * stay hand-maintained is the *actionability* claim inside them, because that is derivable and
+ * it is the claim that costs a human a duplicate external write — the one act new18 §87 treats
+ * as the real harm.
+ *
+ * HOW IT READS THE PAGES. Not by parsing the ROI table as data: a scraped rank would break on a
+ * reordering, which is legitimate. It polices only **directive lines** — the `## ` heading that
+ * introduces a channel's section, and the `|`-delimited table row that ranks it. Those are the
+ * two places these pages order someone to act. Body prose is left free, because both pages must
+ * be able to narrate the history ("this row said *ready to submit*, and it was already done")
+ * without the gate reading the quoted mistake as a fresh instruction.
+ *
+ * WHY NOT "QUEUEING PHRASE AND NO RETIREMENT PHRASE ANYWHERE". That was the first
+ * implementation and its negative control **did not red it**: restoring the stale heading
+ * `(P0, the one to do first)` still passed, because the correction blockquote three lines below
+ * contains "already been done" and satisfied the exemption. A page can narrate a retirement and
+ * still issue the instruction — that is precisely the defect — so a document-scoped exemption
+ * cannot see it. Scoping both claims to the directive line is what makes the control fail.
+ *
+ * Both directions matter: a directive line that still queues a submitted channel re-queues an
+ * external write, and one that never says the act is made lets a reader infer it is still owed.
+ *
+ * ANTI-VACUITY. The cohort is the channels carrying `submission`, derived from the SSOT, and the
+ * gate fails if it is empty, if either page is missing, or if no directive line was found for any
+ * submitted channel across either page — a checkmark over zero lines compared is this repo's
+ * dominant fault class.
+ */
+{
+  console.log("\nChecking: submitted channels are not queued as actions [HD-10]")
+
+  const PAGES = ["artifacts/submissions/ROI.md", "artifacts/submissions/HUMAN-STEPS.md"]
+
+  /* Phrases that QUEUE work. About priority-to-act, not mere mention. */
+  const QUEUEING = [
+    /the one to do first/i,
+    /the first unmade action/i,
+    /start at step 1/i,
+    /ready to submit/i,
+    /do this first/i,
+  ]
+
+  /* Phrases that RETIRE it. One must appear on the directive line itself. */
+  const RETIRING = [/already (?:done|made|submitted|published)/i, /not actionable/i, /do not redo/i]
+
+  const submitted = hosts.flatMap((h) =>
+    (Array.isArray(h.distributionPrimitives) ? h.distributionPrimitives : [])
+      .filter((p) => p.submission)
+      .map((p) => ({ host: h.id, kind: p.kind, date: p.submission?.date })),
+  )
+
+  const missingPages = PAGES.filter((p) => !fs.existsSync(path.join(repoRoot, p)))
+
+  if (submitted.length === 0) {
+    fail(
+      `${path.basename(DATA_FILE)}: no channel records a \`submission\`, so HD-10 has no cohort. ` +
+        `At least one is expected (ADR 0002 exists because submissions get recorded); either the ` +
+        `field was renamed or the records were dropped.`,
+    )
+  } else if (missingPages.length > 0) {
+    fail(
+      `HD-10 audits ${missingPages.join(", ")} and ${missingPages.length === 1 ? "it does" : "they do"} not exist. ` +
+        `A gate that skips a missing page reports agreement having read nothing.`,
+    )
+  } else {
+    let bad = 0
+    let directivesChecked = 0
+
+    for (const page of PAGES) {
+      const lines = fs.readFileSync(path.join(repoRoot, page), "utf8").split("\n")
+
+      for (const c of submitted) {
+        /* A directive line names the channel AND is structurally an instruction: a section
+         * heading, or a ranked table row. Blockquotes and paragraphs are narration. */
+        const directives = lines.filter(
+          (l) => l.includes(c.kind) && (/^#{2,4}\s/.test(l) || /^\s*\|/.test(l)),
+        )
+        if (directives.length === 0) continue // this page does not rank or head this channel
+
+        for (const line of directives) {
+          directivesChecked++
+          const queued = QUEUEING.filter((re) => re.test(line))
+          const retired = RETIRING.some((re) => re.test(line))
+
+          if (queued.length > 0) {
+            bad++
+            fail(
+              `${page}: ${c.host}/${c.kind} records a submission on ${c.date}, but a directive ` +
+                `line still orders the work (matched ${queued.map((re) => re.source).join(", ")}):\n` +
+                `      ${line.trim().slice(0, 160)}\n` +
+                `    Per ADR 0002 a recorded submission date ends actionability regardless of ` +
+                `\`state\` — this is how a human gets sent to duplicate an external write.`,
+            )
+          } else if (!retired) {
+            bad++
+            fail(
+              `${page}: ${c.host}/${c.kind} records a submission on ${c.date}, but its directive ` +
+                `line does not say so:\n      ${line.trim().slice(0, 160)}\n` +
+                `    State it on the line itself (e.g. "already made", "not actionable", ` +
+                `"do not redo") — a reader scanning headings and table rows never reaches the prose.`,
+            )
+          }
+        }
+      }
+    }
+
+    if (directivesChecked === 0) {
+      fail(
+        `HD-10 found no heading or table row naming any of ${submitted.length} submitted channel(s) ` +
+          `(${submitted.map((c) => c.kind).join(", ")}) across ${PAGES.join(", ")}. Either the pages ` +
+          `stopped listing them or the directive-line shapes changed; the check compared nothing.`,
+      )
+    } else if (bad === 0) {
+      pass(
+        `${directivesChecked} directive line(s) naming ${submitted.length} submitted channel(s) ` +
+          `(${submitted.map((c) => `${c.host}/${c.kind}`).join(", ")}) each mark the act already made, ` +
+          `and none queues it as work`,
+      )
+    }
+  }
+}
+
+/*
+ * HD-09: `--agent` in CLI help must name exactly the extractors that exist.
+ *
+ * THE THIRD PARTY. HD-01 ties SSOT ↔ types.ts ↔ bootstrap, so a public page cannot
+ * advertise `--agent x` without an extractor. Nothing tied the CLI's OWN help text to that
+ * same set, and help.ts carries a hand-typed list of agent names. It drifted exactly as a
+ * hand-typed list does: it named 9 while bootstrap registered 13, and the `--auto`
+ * description named 8 display names while `--auto` iterates all 13 via
+ * `getAllSortedByPriority()`. A user reading `--help` saw a shorter product than shipped.
+ *
+ * WHY BOTH DIRECTIONS. Missing names understate the product; extra names are worse — they
+ * promise a command that exits "No config found for agent 'x'" no matter what the user
+ * installs, which reads as CallLint failing to find a config rather than never having
+ * supported it. Set equality is the only claim that catches both.
+ *
+ * The denominator is `bootstrappedExtractors`, derived above from each extractor's own
+ * `agentType` declaration — not from help.ts. A gate that read its expectation out of the
+ * text it audits would pass for any text.
+ */
+{
+  console.log("\nChecking: CLI help --agent list matches registered extractors [HD-09]")
+
+  const HELP_SRC = path.join(repoRoot, "apps/cli/src/commands/help.ts")
+  if (!fs.existsSync(HELP_SRC)) {
+    fail(`HD-09 cannot find ${path.relative(repoRoot, HELP_SRC)} — the gate has no subject`)
+  } else {
+    const helpText = fs.readFileSync(HELP_SRC, "utf8")
+
+    // The `--agent <type>` line enumerates the supported types in parentheses.
+    const agentLine = helpText.match(/--agent <type>[^\n(]*\(([^)]*)\)/)
+    if (!agentLine) {
+      fail(
+        `HD-09 could not find a "--agent <type> ... (a, b, c)" enumeration in help.ts. ` +
+          `Without it the gate has nothing to compare and would pass vacuously.`,
+      )
+    } else {
+      const listed = new Set(
+        agentLine[1]
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      )
+
+      if (listed.size === 0) {
+        fail(`HD-09 parsed an EMPTY --agent list out of help.ts — comparing against nothing`)
+      }
+
+      const missing = [...bootstrappedExtractors].filter((t) => !listed.has(t)).sort()
+      const extra = [...listed].filter((t) => !bootstrappedExtractors.has(t)).sort()
+
+      if (missing.length > 0) {
+        fail(
+          `HD-09: help.ts omits ${missing.length} registered extractor(s) from its --agent ` +
+            `list: ${missing.join(", ")}. Users cannot discover a command the help does not name.`,
+        )
+      }
+      if (extra.length > 0) {
+        fail(
+          `HD-09: help.ts advertises ${extra.length} --agent value(s) with no registered ` +
+            `extractor: ${extra.join(", ")}. Each would exit "No config found for agent", ` +
+            `which reads as a failed lookup rather than an unsupported host.`,
+        )
+      }
+      if (missing.length === 0 && extra.length === 0) {
+        pass(
+          `help.ts --agent list matches all ${bootstrappedExtractors.size} registered ` +
+            `extractors exactly (no omissions, no phantoms)`,
+        )
+      }
+    }
+
+    /*
+     * The `--auto` blurb must not carry its own copy of the roster. It ran all 13 while
+     * naming 8, and a second list is a second thing to drift; deferring to `--agent` is
+     * the only spelling that cannot disagree with it.
+     */
+    const autoLine = helpText.match(/^\s*--auto\s+(.*)$/m)
+    if (!autoLine) {
+      fail(`HD-09 could not find the --auto line in help.ts`)
+    } else {
+      const named = [...bootstrappedExtractors].filter((t) => autoLine[1].includes(t))
+      if (named.length > 0 && named.length < bootstrappedExtractors.size) {
+        fail(
+          `HD-09: the --auto description names ${named.length} of ` +
+            `${bootstrappedExtractors.size} agents (${named.sort().join(", ")}), but --auto ` +
+            `runs every registered extractor. Either name all of them or refer to --agent's ` +
+            `list; a partial roster understates what --auto scans.`,
+        )
+      } else {
+        pass(`--auto description carries no partial agent roster`)
+      }
     }
   }
 }

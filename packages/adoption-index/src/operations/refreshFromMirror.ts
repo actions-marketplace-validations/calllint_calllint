@@ -75,17 +75,15 @@ import { applyWithdrawal, type ApplyWithdrawalResult } from "./applyWithdrawal.j
  * (2026-08-04). At 40_000 the fail-closed guard would still have fired on every scheduled run —
  * the fix I first shipped for this defect did not clear it.
  *
- * 100_000 is `DEFAULT_MAX_PAGES` x `PAGE_SIZE`, and the two ceilings are deliberately EQUAL so
- * that neither is dead code: a record cap below pages x page-size can never let the page ceiling
- * fire, and above it can never fire itself. Equal, whichever exit reports first is the one that
- * actually bound, and the operator's remedy names the knob that will change the outcome.
+ * The live registry has now exceeded the former 100_000-record ceiling. Keep a generous raw-read
+ * margin above the served snapshot cap so growth fails closed before a truncated projection can
+ * be committed. The page ceiling remains an independent backstop for pathological pagination.
  *
- * Why not more headroom: `DEFAULT_MAX_PAGES` argues the upper bound in wall-clock — a ceiling
- * the job cannot reach before its timeout is not the limit that binds, and a timeout truncates
- * SILENTLY, bypassing this guard entirely. That argument caps this number too, since the two
- * move together.
+ * The scheduled workflow now downloads the source in bounded, durable windows, then replays the
+ * verified pages locally. This raw-read ceiling protects completeness of that replay; the network
+ * download window is bounded independently in `registryDownload.ts`.
  */
-export const DEFAULT_MIRROR_MAX_ENTRIES = 100_000
+export const DEFAULT_MIRROR_MAX_ENTRIES = 200_000
 
 export interface RefreshFromMirrorOptions {
   store: AdoptionIndexStore
@@ -328,7 +326,13 @@ export async function refreshFromMirror(opts: RefreshFromMirrorOptions): Promise
   // is append-only — there is no DELETE in this package — so its memory of a withdrawn
   // subject outlives the withdrawal, and nothing else in the run can notice the absence.
   // Sorted so the reported set (and any log line built from it) is deterministic.
-  const absentFromSource = [...subjectsBefore].filter((id) => !sync.observedNativeIds.has(id)).sort()
+  // An incremental read only contains the changed window. Treating every subject outside that
+  // window as absent would withdraw the entire mirror on an otherwise healthy weekly run. Only a
+  // complete reconciliation can make an absence claim.
+  const absentFromSource =
+    (opts.mode ?? "full") === "full"
+      ? [...subjectsBefore].filter((id) => !sync.observedNativeIds.has(id)).sort()
+      : []
 
   const snapshotDigest = cohortDigest(snapshot)
 

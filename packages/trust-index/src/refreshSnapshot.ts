@@ -61,8 +61,8 @@
  * alone), and the boundary scan asserts it rather than trusting it.
  *
  * ARTIFACT RESOLUTION (R-4) is step 1b, and it is DEFAULT ON. Safe to default on because it
- * writes only under `.var/calllint-adoption-index/` — gitignored, never cached — so a scheduled
- * run's PR DIFF IS UNCHANGED by it. What it adds to a run is public HTTP GETs whose bytes are
+ * writes only under `.var/calllint-adoption-index/` — gitignored, not committed; the scheduled
+ * workflow persists it in an Actions cache for the next incremental run. What it adds to a run is public HTTP GETs whose bytes are
  * hashed, statically inspected, and stored; never executed, extracted, or installed (ADR 0061 §2).
  * `TRUST_INGEST_ARTIFACTS=0` disables it, following the `resolveMaxEntries` fail-safe precedent.
  *
@@ -100,21 +100,30 @@ import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import {
   AdoptionIndexStore,
+  beginCompilerRun,
+  buildCasManifest,
   compileEvidence,
+  concludeCompilerRun,
   createAdapterRegistry,
   createOfficialRegistryAdapter,
   describeArtifactResolution,
   describeCohortConservation,
   describeEvidenceCompilation,
+  emptyRunMetrics,
+  gradeRun,
   npmArtifactAdapter,
   openBetterSqlite3,
   refreshFromMirror,
   resolveArtifacts,
   resolveIndexPaths,
+  writeCasManifest,
+  writeRunReport,
+  RUN_REPORT_SCHEMA,
   describeSourceChange,
   DEFAULT_MIRROR_MAX_ENTRIES,
   DEFAULT_MAX_PAGES,
   MIGRATIONS_DIRNAME,
+  type CompilerRunMetrics,
 } from "@calllint/adoption-index"
 import { hashJson } from "@calllint/fingerprint"
 // A POLICY NAME, in the INGESTION plane. Not a decision: `hashJson(policy)` is a FINGERPRINT,
@@ -138,6 +147,15 @@ import {
 } from "./fetchRegistry.js"
 import { parseSnapshot } from "./snapshot.js"
 import { SNAPSHOT_PATH, engineVersion } from "./bake.js"
+import { advanceRatchetFloor } from "./advanceRatchet.js"
+
+/**
+ * Gate S0's source, whose regression ratchet this bin advances (ADR 0091).
+ *
+ * Derived from this module's own location rather than `process.cwd()`, so a scheduled run, a local
+ * `pnpm ingest:trust-index` from any directory, and a test all write the same file.
+ */
+const GATE_S0_PATH = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "scripts", "gate-s0.ts")
 
 /**
  * Resolve the ingestion cap with cumulative coverage auto-growth (Amendment v1, Section E).
@@ -312,8 +330,19 @@ export function resolveEvidenceEnabled(env: Record<string, string | undefined>):
  *
  * Resolved from THIS module's URL rather than from `process.cwd()`, because the store's
  * `cwd` option and its migrations source are two independent things: `cwd` decides where
- * `.var/` lands (the repo root, when this runs from the workflow), while the migrations
- * ship inside the package and must be found wherever it is installed from.
+ * `.var/` lands, while the migrations ship inside the package and must be found wherever
+ * it is installed from.
+ *
+ * ~~(the repo root, when this runs from the workflow)~~ **STRUCK 2026-08-28: measured false.** The
+ * workflow runs `pnpm ingest:trust-index`, which is `pnpm --filter @calllint/trust-index ingest`, and
+ * `--filter` sets `cwd` to the PACKAGE directory — so `.var/` lands in `packages/trust-index/`, not at
+ * the repo root. That is not a hypothetical: `packages/trust-index/.var/calllint-adoption-index/` holds
+ * a 2551808-byte database with 298 canonical subjects, while the repo-root path this comment described
+ * holds an empty 131072-byte one. `scripts/gate-s1.ts` believed this sentence and spent three weeks
+ * measuring the empty store; see `artifacts/gate-s1/open-items.md` S1-OPEN-4. Left struck rather than
+ * corrected in place because the wrong location is the interesting part — the systemd unit
+ * (`deploy/adoption-index/calllint-adoption-worker.service`) sets `WorkingDirectory=/opt/calllint`, so
+ * `cwd` genuinely differs per caller and any future reader needs to know it is a seam, not a constant.
  */
 function migrationsDir(): string {
   return resolve(fileURLToPath(import.meta.url), "..", "..", "..", "adoption-index", MIGRATIONS_DIRNAME)
@@ -349,12 +378,11 @@ async function main(): Promise<void> {
 
   const maxEntries = resolveMaxEntries(process.env, previousCount)
   const mirrorMaxEntries = resolveMirrorMaxEntries(process.env, maxEntries)
-  const maxPages = resolveMirrorMaxPages(process.env)
+  const maxPages = resolveMirrorMaxPages(process.env); const registryReplayDir = process.env.TRUST_REGISTRY_REPLAY_DIR?.trim() || null; const registryReplay = registryReplayDir === null ? null : (await import("./registryDownload.js")).replayRegistry(registryReplayDir)
 
-  // 1. Mirror the full source into the adoption index, then project the snapshot from it
-  //    (the only network step). The store self-migrates on open, so a cold CI checkout —
-  //    which every scheduled run is, since `.var/` is gitignored and never cached — takes
-  //    the same path as a warm one.
+  // 1. Mirror the source into the adoption index, then project the snapshot from it
+  //    (the only network step). Scheduled runs restore the store cache and use incremental mode;
+  //    an empty cache has no watermark and naturally bootstraps from the source.
   const cwd = process.cwd()
   const paths = resolveIndexPaths(cwd)
   for (const dir of paths.dirs) mkdirSync(dir, { recursive: true })
@@ -409,20 +437,276 @@ async function main(): Promise<void> {
           )
       : undefined
 
-    mirrored = await refreshFromMirror({
+    // 1d. THE RUN BRACKET (R-6, wired here for the first time). Until this line `compiler_runs`
+    //     had no non-test writer anywhere in the repository, and `artifacts/gate-s1/open-items.md`
+    //     S1-OPEN-1 recorded the consequence: four of Gate S1's seven measures print `✗ REFUSED`
+    //     because they are properties of a compiler RUN and no run was ever recorded.
+    //
+    //     WHY HERE AND NOT IN A NEW BIN. The obvious reading of "the queue is a library with no
+    //     driver" is that a driver must be written. Measured, that reading is wrong: all four
+    //     stages `domain/job.ts:52` names ALREADY run in production — `syncSource` and
+    //     `resolveIdentity` inside `refreshFromMirror`, `resolveArtifacts` and `compileEvidence`
+    //     through the two ports above, both defaulted ON. The 78 artifact versions and 45 CAS
+    //     blobs in `packages/trust-index/.var/` are that pipeline's output. So a separate driver
+    //     would not give the queue its first real work; it would run a SECOND copy of work that
+    //     already happens, and the two would disagree. What was missing is not execution — it is
+    //     BOOKKEEPING over the execution that already occurs, which is exactly what
+    //     `domain/job.ts:57` means by "wiring the stages to consume from it is later work".
+    //
+    //     WHY NOT `withCompilerRun`, WHICH EXISTS FOR PRECISELY THIS. Because it CANNOT bracket
+    //     this body, and the reason is a real defect rather than a preference. It is a synchronous
+    //     `try/catch` (`compilerQueue.ts:438`); `refreshFromMirror` is `async`. A synchronous
+    //     `try` around a call that returns a promise completes the instant the promise is
+    //     CONSTRUCTED, so the rejection surfaces after the `catch` has gone out of scope: the
+    //     handler never runs, no `FAILED` row is written, and the run sits in `RUNNING` forever —
+    //     the exact state its docblock says it exists to prevent, since `jobStates.ts` gives
+    //     `RUNNING` no self-edge. Every existing test drives it with a synchronous body
+    //     (`job-lease.test.ts:759,860`), so nothing in the suite could have caught this. It is
+    //     recorded as S1-OPEN-5 rather than fixed here: making the bracket generic over
+    //     `T | Promise<T>` changes a shipped R-6 signature, which is not this batch's business.
+    //
+    //     So the bracket is open-coded with `try/catch/await`, which is what the async shape
+    //     requires, and it keeps `withCompilerRun`'s two load-bearing properties verbatim:
+    //     `metricsOf` is read AFTER the body (so a crash records the work that really happened
+    //     instead of six zeros), and the success path concludes the run explicitly because only
+    //     the body knows its output manifest.
+    const runMetrics: CompilerRunMetrics = emptyRunMetrics()
+    const runInputDigest = hashJson({ retainedNames, maxEntries, mirrorMaxEntries, maxPages })
+    const runId = beginCompilerRun({
       store,
-      adapter: createOfficialRegistryAdapter(DEFAULT_ENDPOINT),
-      fetchImpl: fetch,
-      now,
-      endpoint: DEFAULT_ENDPOINT,
-      snapshotMaxEntries: maxEntries,
-      mirrorMaxEntries,
-      maxPages,
-      mode: "full",
-      retainedNames,
-      ...(artifactPort === undefined ? {} : { artifactPort }),
-      ...(evidencePort === undefined ? {} : { evidencePort }),
+      runType: "full",
+      // The digest over what this pass CONSUMES. `retainedNames` plus the three caps are the
+      // inputs that decide which cohort the run reads; `now` is deliberately excluded, since a
+      // replay with the same inputs is the same run and a clock read would make every run unique.
+      inputManifestDigest: runInputDigest,
+      startedAt: now,
     })
+
+    /**
+     * Project the run onto `reports/run-<id>.json`, so a reader that cannot open SQLite can still
+     * see what happened.
+     *
+     * `scripts/gate-s1.ts` counts files in `reports/` but deliberately never opens the database
+     * (`better-sqlite3` is pinned against an ABI cliff, and a gate that cannot load a native module
+     * reports nothing). Until now nothing wrote that directory, so the gate read `reports=0`
+     * forever and could not tell "no run yet" from "no writer was ever built".
+     *
+     * Declared ONCE and called on both the success and the failure path, because the failure path
+     * is the one that matters most to a gate and is the one a second hand-written copy would get
+     * wrong. It takes the manifest as a parameter for the same reason `concludeCompilerRun` does:
+     * only the body knows whether there is one.
+     *
+     * `gradeRun` is reused rather than re-derived — the report must not be able to disagree with
+     * the `compiler_runs` row about the outcome, and the only way to guarantee that is to call the
+     * same function on the same inputs.
+     *
+     * Failure to write a report must NOT fail the run: this is a projection, the row is the record
+     * of truth, and losing the readable copy is strictly less bad than discarding a completed
+     * compile. It is logged loudly instead, because a silent write failure would recreate the exact
+     * blindness this file exists to remove.
+     */
+    const projectRunReport = (outputManifestDigest: string | null): void => {
+      try {
+        const written = writeRunReport(paths.root, {
+          schema: RUN_REPORT_SCHEMA,
+          runId,
+          runType: "full",
+          outcome: gradeRun(runMetrics, outputManifestDigest),
+          startedAt: now,
+          completedAt: now,
+          outputManifestDigest,
+          inputManifestDigest: runInputDigest,
+          metrics: runMetrics,
+          attempts: {
+            // Raw counts, denominators included, never rates — see `runReport.ts`. `null` when the
+            // stage did not run at all, which a reader must not confuse with a stage that ran and
+            // counted zero.
+            artifacts:
+              mirrored?.artifacts === undefined || mirrored?.artifacts === null
+                ? null
+                : {
+                    considered: mirrored.artifacts.considered,
+                    fetched: mirrored.artifacts.fetched,
+                    unavailable: mirrored.artifacts.unavailable,
+                    rejected: mirrored.artifacts.rejected,
+                    skippedNoAdapter: mirrored.artifacts.skippedNoAdapter,
+                    cached: mirrored.artifacts.cached,
+                  },
+            evidence:
+              mirrored?.evidence === undefined || mirrored?.evidence === null
+                ? null
+                : {
+                    considered: mirrored.evidence.considered,
+                    compiled: mirrored.evidence.compiled,
+                    unchanged: mirrored.evidence.unchanged,
+                    noDigest: mirrored.evidence.noDigest,
+                    blobUnreadable: mirrored.evidence.blobUnreadable,
+                    archiveRefused: mirrored.evidence.archiveRefused,
+                  },
+          },
+          // Mean/p95 artifact-attempt duration (v3, ADR 0097). COPIED from what `resolveArtifacts`
+          // measured, never recomputed here, for the same reason the six counters above are copied:
+          // a second derivation is how two numbers about one run start to disagree.
+          //
+          // `null` on three distinct paths, all of which mean "no distribution exists" rather than
+          // "the distribution is zero": the crash path (`mirrored` unassigned), a run with the
+          // artifact port disabled (`artifacts === null`), and a run whose every considered artifact
+          // was `NO_ADAPTER` (`processing === null`, decided by `processingTimeStats`). A `0 ms`
+          // here would claim an instantaneous compiler on the strength of no observations.
+          processing: mirrored?.artifacts?.processing ?? null,
+          // What the run SAW OF ITS SOURCE (v2) — a different question from `attempts`, which
+          // records what it did with what it saw. Gate S2's threshold is 500 served records, and a
+          // shortfall has two causes needing opposite actions: upstream holds fewer than 500 (no
+          // local fix), or our cap ended the read (raise the named knob). Nothing recorded which,
+          // because the snapshot's `count` is what WE emitted.
+          //
+          // COPIED FROM `mirrored.sync`, never recomputed. `syncSource` already decided both values
+          // and its own docblock explains why they are two fields rather than one; a second
+          // derivation here is how two numbers about one run start to disagree — the same rule the
+          // six counters above follow.
+          //
+          // `null` on the crash path, where `mirrored` is unassigned. Not zeros: a run that threw
+          // before its mirror returned has not measured its source coverage, and `capReached: false`
+          // would be the strongest possible claim made by the run least entitled to make it.
+          source:
+            mirrored === undefined
+              ? null
+              : {
+                  recordsRead: mirrored.mirroredRecords,
+                  capReached: mirrored.sync.capReached,
+                  truncationReason: mirrored.sync.truncationReason,
+                  snapshotMaxEntries: maxEntries,
+                  mirrorMaxEntries,
+                },
+        })
+        console.log(`run report: ${written}`)
+      } catch (reportErr) {
+        console.error(`run report NOT written for ${runId}: ${String(reportErr)}`)
+      }
+    }
+
+    /**
+     * Project the run's CAS references onto `cas/manifests/run-<id>.json`.
+     *
+     * The second projection of one run, and the same argument as `projectRunReport` above:
+     * `gate-s1.ts` counts files in `cas/manifests` and has printed `0` on every run since it was
+     * written, because that directory was declared in `INDEX_SUBDIRS` from the first commit and
+     * nothing ever wrote it. Its `cas-dedup-rate` measure refused for a reason it stated exactly —
+     * a dedup rate is `distinct blobs ÷ manifest references`, and the denominator did not exist.
+     *
+     * WRITTEN ONLY WHEN THE ARTIFACT STAGE ACTUALLY RAN. `mirrored.artifacts` is `null` when no
+     * artifact port was passed (`TRUST_INGEST_ARTIFACTS=0`), and an empty manifest in that case
+     * would assert "this run referenced no blobs" about a run that was never asked to look. That is
+     * precisely the not-run-vs-ran-and-counted-zero distinction `attempts.artifacts` keeps one
+     * function up, and collapsing it here would hand the gate a zero denominator wearing a
+     * measurement's clothes — the defect that kept the measure refused in the first place.
+     *
+     * A run that resolved artifacts and referenced none DOES write a manifest, with zero
+     * references. That is a fact about the store, and the gate is built to refuse a zero
+     * denominator loudly rather than divide by it.
+     *
+     * References come from `records`, which `resolveArtifacts` already returns — `digest` and
+     * `deduplicated` are `verifyAndStore`'s own values, carried through untouched. No second
+     * derivation, for the reason the six counters above give: that is how two numbers about one run
+     * start to disagree. `FETCHED` is the only outcome with a digest, so it is the only one that
+     * yields a reference; the others are attempt outcomes and the run report already counts them.
+     *
+     * Failure to write must NOT fail the run, matching `projectRunReport`: this is a projection, the
+     * CAS itself is the record of truth, and losing the readable copy is strictly less bad than
+     * discarding a completed compile. Logged loudly, because a silent write failure would recreate
+     * the exact blindness this exists to remove.
+     */
+    const projectCasManifest = (): void => {
+      const artifacts = mirrored?.artifacts
+      if (artifacts === undefined || artifacts === null) return
+      try {
+        const written = writeCasManifest(
+          paths.root,
+          buildCasManifest({
+            runId,
+            completedAt: now,
+            references: artifacts.records
+              .filter((r) => r.outcome === "FETCHED" && r.immutableDigest !== null)
+              .map((r) => ({
+                artifactVersionId: r.artifactVersionId,
+                digest: r.immutableDigest as string,
+                deduplicated: r.deduplicated,
+              })),
+          }),
+        )
+        console.log(`cas manifest: ${written}`)
+      } catch (manifestErr) {
+        console.error(`cas manifest NOT written for ${runId}: ${String(manifestErr)}`)
+      }
+    }
+
+    try {
+      mirrored = await refreshFromMirror({
+        store,
+        adapter: createOfficialRegistryAdapter(DEFAULT_ENDPOINT),
+        fetchImpl: registryReplay?.fetchImpl ?? fetch,
+        now,
+        endpoint: DEFAULT_ENDPOINT,
+        snapshotMaxEntries: maxEntries,
+        mirrorMaxEntries: registryReplay?.maxEntries ?? mirrorMaxEntries,
+        maxPages: registryReplay?.maxPages ?? maxPages,
+        mode: resolveSyncMode(process.env),
+        retainedNames,
+        ...(artifactPort === undefined ? {} : { artifactPort }),
+        ...(evidencePort === undefined ? {} : { evidencePort }),
+      })
+
+      // The six counters, each from the ONE place that already reports it — never recomputed here,
+      // because a second derivation is how two numbers about one run start to disagree.
+      //
+      // `failures` is the load-bearing one: it is what `gradeRun` reads to decide SUCCEEDED vs
+      // PARTIAL, and it counts artifact resolution ATTEMPTS THAT FAILED (`unavailable` + `rejected`)
+      // plus evidence compilations that could not read their blob. `skippedNoAdapter` is NOT
+      // included — `resolveArtifacts.ts:33` states that not-tried is not the same as tried-and-
+      // failed, and folding it in would make a run with no npm adapter read as a run that failed.
+      runMetrics.sourceRecordsRead = mirrored.mirroredRecords
+      runMetrics.subjectsCompiled = mirrored.identity.subjects
+      runMetrics.artifactsResolved = mirrored.artifacts?.fetched ?? 0
+      runMetrics.evidenceCompiled = mirrored.evidence?.compiled ?? 0
+      runMetrics.recordsEmitted = mirrored.snapshot.count
+      runMetrics.failures =
+        (mirrored.artifacts?.unavailable ?? 0) +
+        (mirrored.artifacts?.rejected ?? 0) +
+        (mirrored.evidence?.blobUnreadable ?? 0) +
+        (mirrored.evidence?.archiveRefused ?? 0)
+
+      // `snapshotDigest` is the output manifest: it is `hashJson` over the projected cohort's
+      // entries, i.e. over exactly what this pass produced, and it is already persisted to
+      // `source_checkpoints.snapshot_digest` for the next run to compare. Reusing it keeps one
+      // definition of "what this run emitted" rather than inventing a second.
+      concludeCompilerRun({
+        store,
+        runId,
+        outputManifestDigest: mirrored.snapshotDigest,
+        completedAt: now,
+        metrics: runMetrics,
+      })
+      projectRunReport(mirrored.snapshotDigest)
+      projectCasManifest()
+    } catch (err) {
+      // A null manifest is what makes `gradeRun` record FAILED — the store refuses any other grade
+      // without a digest, so the two cannot disagree. Re-thrown: the run is recorded, not absorbed.
+      concludeCompilerRun({
+        store,
+        runId,
+        outputManifestDigest: null,
+        completedAt: now,
+        metrics: runMetrics,
+      })
+      projectRunReport(null)
+      // Called on the failure path too, and it self-suppresses when the artifact stage did not run
+      // (`mirrored` unassigned on a crash, so `mirrored?.artifacts` is `undefined`). A run that
+      // crashed AFTER resolving artifacts really did reference those blobs, and dropping the
+      // manifest would make the CAS hold bytes no manifest accounts for — an orphan the gate would
+      // report against the wrong side.
+      projectCasManifest()
+      throw err
+    }
   } finally {
     store.close()
   }
@@ -434,12 +718,31 @@ async function main(): Promise<void> {
   writeFileSync(SNAPSHOT_PATH, snapshotText, "utf8")
   const committed = parseSnapshot(snapshotText)
 
+  // 2b. Advance Gate S0's regression ratchet to the cohort just committed (ADR 0091).
+  //
+  //     Done HERE, in the same act that writes the snapshot, because the floor and the cohort are
+  //     a COHERENT PAIR: `gate-s0.ts` exits 2 at load time when the floor exceeds the committed
+  //     cohort, so a run that wrote one without the other would leave the repo in a state its own
+  //     gate refuses. A separate workflow step could be skipped, reordered, or omitted from a local
+  //     `pnpm ingest:trust-index`; a call on this line cannot.
+  //
+  //     It can only ever RAISE the floor (`Math.max`, argued in `advanceRatchet.ts`). A shrunken
+  //     cohort leaves the floor at its high-water mark and reds, which is the ratchet doing its job.
+  const ratchet = advanceRatchetFloor(GATE_S0_PATH, committed.count)
+
   // Cumulative coverage observability (Amendment v1, §M)
   const currentRetainedCount = retainedNames.filter((name) =>
     committed.entries.some((e) => e.name === name),
   ).length
   const newlyAdmittedCount = committed.count - currentRetainedCount
   const atCeiling = committed.count >= CUMULATIVE_COVERAGE_CEILING
+  // A run that rewrites a GATE says so. The hold case is printed too, not omitted: "the ratchet did
+  // not move" and "the ratchet was not considered" are different facts about a run, and an operator
+  // reading a shrink needs to see that the floor deliberately stayed above the cohort.
+  const ratchetClause = ratchet.advanced
+    ? `ratchet: S0_REGRESSION_FLOOR ${ratchet.from} -> ${ratchet.to}; `
+    : `ratchet: S0_REGRESSION_FLOOR held at ${ratchet.from}; `
+
   const coverageClause = atCeiling
     ? `coverage: ${currentRetainedCount} retained, target ${maxEntries}, ${newlyAdmittedCount} newly admitted, ceiling reached; `
     : `coverage: ${currentRetainedCount} retained, target ${maxEntries}, ${newlyAdmittedCount} newly admitted, ${committed.count} served; `
@@ -488,6 +791,7 @@ async function main(): Promise<void> {
       `${mirrored.currentSubjects} current subject(s); ` +
       conservationClause +
       coverageClause +
+      ratchetClause +
       `snapshot: ${committed.count} entry(ies) @ ${committed.fetchedAt}; ` +
       `cohort digest ${mirrored.snapshotDigest}; ` +
       artifactClause +
@@ -513,4 +817,9 @@ if (invokedAsScript) {
     console.error(err)
     process.exit(1)
   })
+}
+
+/** Select the workflow's source reconciliation mode; unknown values fail closed to incremental. */
+export function resolveSyncMode(env: Record<string, string | undefined>): "full" | "incremental" {
+  return env.TRUST_INGEST_SYNC_MODE?.trim().toLowerCase() === "full" ? "full" : "incremental"
 }

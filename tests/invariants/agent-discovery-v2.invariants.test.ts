@@ -477,6 +477,129 @@ describe("§9 / §3040 — every required harness tier is covered", () => {
 })
 
 /*
+ * §14 "COVERAGE TARGETS" — the Cohort 10 membership obligation.
+ *
+ * WHY THIS IS A SEPARATE OBLIGATION FROM §9, AND NOT A RESTATEMENT OF IT. §9 names fourteen
+ * hosts across three tiers and asks that a *record* exist for each. §14 names ten and asks
+ * something different: that Cohort 10 be the set of "core agent harnesses" CallLint has
+ * actually *reached* — so the obligation is on the published discovery surface, not on the
+ * SSOT alone. Measured, the two lists are not the same set and neither contains the other:
+ * §14 includes `deepseek` (§9 Tier 2 as `deepseek-harness`) and `kiro`, and OMITS four hosts
+ * §9 requires (`continue`, `roo-code`, `codebuddy`, `qwen-code`). Deriving either from the
+ * other would silently discard one document's intent.
+ *
+ * WHY IT IS ASSERTED ON THE INDEX AND THE PAGE, NOT ONLY ON THE SSOT. §13 defines the unit as
+ * "verified discovery surface", not "number of pages" and not "row in a data file". A host
+ * present in `hosts[]` but absent from `agent-discovery-index.json` would satisfy a
+ * SSOT-only assertion while being undiscoverable — which is the precise failure §13's
+ * re-definition of the unit exists to name. So each member is checked at three places that
+ * can disagree: the SSOT record, the published index entry, and the served page.
+ *
+ * WHAT IT DELIBERATELY DOES NOT ASSERT. Not that any member is `NATIVE`, and not that any
+ * member has a command. §9's closing line governs §14 too — "Do not claim implementation
+ * where none exists" — and Cohort 10 contains `copilot-cli` (DISCOVERY_ONLY today). A
+ * membership obligation that implied support would manufacture a support claim out of a
+ * coverage requirement, so the assertion is the weaker, correct one: the surface exists and
+ * is honestly labelled.
+ *
+ * ANCHORED ON `id`, FOR THE SAME REASON AS §9. §14 spells its members as display names and
+ * three do not match this repo's strings: "Copilot" is `GitHub Copilot CLI`, "Codex" is
+ * `OpenAI Codex`, and "DeepSeek" is `DeepSeek Harness`. The name→id mapping is made once,
+ * here, in a reviewed constant.
+ */
+const COHORT_10: readonly string[] = [
+  // §14 spelling, in §14's order: Claude Code, Codex, Cursor, Copilot, Cline,
+  // Gemini CLI, OpenCode, DeepSeek, WorkBuddy, Kiro.
+  "claude-code",
+  "codex",
+  "cursor",
+  "copilot-cli",
+  "cline",
+  "gemini-cli",
+  "opencode",
+  "deepseek-harness",
+  "workbuddy",
+  "kiro",
+] as const
+
+describe("§14 / §13 — Cohort 10 is a reached discovery surface, not a page count", () => {
+  it("reads a non-empty cohort and a non-empty obligation (anti-vacuity premise)", () => {
+    /* Both denominators before any claim: an empty COHORT_10 would make every loop below
+     * pass while observing nothing, and so would an index that lost its surfaces. */
+    expect(COHORT_10.length, "§14 names exactly ten core harnesses").toBe(10)
+    expect(new Set(COHORT_10).size, "COHORT_10 has a duplicate member").toBe(10)
+    expect(SSOT.hosts.length).toBeGreaterThan(10)
+    expect(INDEX.surfaces.length).toBeGreaterThan(10)
+  })
+
+  it("is NOT derivable from §9's tiers — the two documents ask different things", () => {
+    /* Pinned as a MEASURED difference. If a future edit made §14 a subset of a single §9
+     * tier, this should be deleted deliberately rather than satisfied by accident. */
+    const tier0 = new Set(REQUIRED_COVERAGE.tier0)
+    expect(COHORT_10.some((id) => !tier0.has(id)), "§14 would collapse into §9 Tier 0").toBe(true)
+    const cohort = new Set(COHORT_10)
+    const requiredButNotCore = [
+      ...REQUIRED_COVERAGE.tier0,
+      ...REQUIRED_COVERAGE.tier1,
+      ...REQUIRED_COVERAGE.tier2,
+    ].filter((id) => !cohort.has(id))
+    expect(
+      requiredButNotCore.sort(),
+      "§9 requires records for hosts §14 does not call core; if this is now empty the two " +
+        "obligations have merged and this block's premise needs rewriting, not retuning",
+    ).toEqual(["codebuddy", "continue", "qwen-code", "roo-code"])
+  })
+
+  it("has an SSOT record for every Cohort 10 member", () => {
+    const ids = new Set(SSOT.hosts.map((h) => h.id))
+    const missing = COHORT_10.filter((id) => !ids.has(id))
+    expect(missing, `§14 Cohort 10 members with no SSOT record: ${missing.join(", ")}`).toEqual([])
+  })
+
+  it("publishes every Cohort 10 member as an agent-harness in the discovery index", () => {
+    /* §13's unit — "verified discovery surface". A host in `hosts[]` but not in the index is
+     * exactly the case a SSOT-only assertion cannot see. */
+    const byId = new Map(
+      INDEX.surfaces.filter((s) => s.type === "agent-harness").map((s) => [s.id, s]),
+    )
+    const missing = COHORT_10.filter((id) => !byId.has(id))
+    expect(
+      missing,
+      `§14 members absent from agent-discovery-index.json as agent-harness: ${missing.join(", ")}`,
+    ).toEqual([])
+  })
+
+  it("serves a page for every Cohort 10 member at its canonical path", () => {
+    const missing: string[] = []
+    for (const id of COHORT_10) {
+      const host = SSOT.hosts.find((h) => h.id === id)!
+      const page = path.join(repoRoot, "apps/web/public", host.canonicalPath, "index.html")
+      if (!existsSync(page)) missing.push(`${id} -> ${host.canonicalPath}`)
+    }
+    expect(missing, `§14 members with no served page: ${missing.join(", ")}`).toEqual([])
+  })
+
+  it("does NOT turn Cohort 10 membership into a support claim (§9's closing constraint)", () => {
+    /* The failure this exists to prevent, same shape as the §9 block: a coverage target
+     * manufacturing an implementation claim. Cohort 10 is fully reached AND not entirely
+     * NATIVE, and both halves must stay visible. */
+    const known = new Set(["NATIVE", "DISCOVERY_ONLY", "DEFERRED", "CONFIG_SCAN"])
+    const classes: Record<string, number> = {}
+    for (const id of COHORT_10) {
+      const host = SSOT.hosts.find((h) => h.id === id)!
+      expect(known.has(host.supportClass), `${id} has an unknown supportClass`).toBe(true)
+      expect(host.coverageBoundary, `${id} must state its coverage boundary`).toBeTruthy()
+      classes[host.supportClass] = (classes[host.supportClass] ?? 0) + 1
+    }
+    expect(
+      (classes.NATIVE ?? 0) < COHORT_10.length,
+      "every Cohort 10 member is now NATIVE, so 'reached' and 'supported' have collapsed into " +
+        "one claim — rewrite this test's premise, do not retune it",
+    ).toBe(true)
+  })
+})
+
+/*
  * §6 "Agent Adoption Coverage Index" — the published `coverage` block.
  *
  * WHY `REQUIRED_COVERAGE` ABOVE STAYS HARDCODED NOW THAT THE SSOT CARRIES `coverageTier`.
@@ -563,11 +686,24 @@ describe("§6 — the coverage index publishes the obligation, not just the coun
      * first — it is what keeps a fully-covered tier from reading as a fully-supported one.
      * If a later change would take DISCOVERY_ONLY to 0, do NOT simply retune the number:
      * at that point tier0 IS fully supported, and this test's premise has to be rewritten
-     * rather than rebalanced. */
+     * rather than rebalanced.
+     *
+     * UPDATED 2026-08-25 (3/2 -> 4/1): codex became NATIVE once `parseConfigText` learned
+     * to dispatch TOML — before that `--agent codex` and `--auto` both died on the real
+     * `~/.codex/config.toml`. Checked against the instruction above rather than around it:
+     * DISCOVERY_ONLY is 1, not 0 (`copilot-cli`), so tier0 is still NOT fully supported and
+     * the premise holds. The remaining margin is one host, so the second assertion is now
+     * ALSO written as a > 0 claim: if the next promotion empties the class, that reds with
+     * the reason attached instead of inviting another retune. */
     const t0 = cov!.byTier.tier0!
     expect(t0.present).toBe(t0.required)
-    expect(t0.bySupportClass.NATIVE).toBe(3)
-    expect(t0.bySupportClass.DISCOVERY_ONLY).toBe(2)
+    expect(t0.bySupportClass.NATIVE).toBe(4)
+    expect(t0.bySupportClass.DISCOVERY_ONLY).toBe(1)
+    expect(
+      t0.bySupportClass.DISCOVERY_ONLY ?? 0,
+      "tier0 is now entirely NATIVE, so 'fully covered' and 'fully supported' have collapsed " +
+        "into the same claim — rewrite this test's premise (see the note above), do not retune",
+    ).toBeGreaterThan(0)
     /* No boolean anywhere in the block that a consumer could read as "verified". */
     const json = JSON.stringify(cov)
     expect(json).not.toMatch(/"verified"|"unverified"|"supported":/)
@@ -705,22 +841,54 @@ describe("§22 truth / §23 NC-05 — a support claim requires a shipped mechani
 describe("§22 harness representation", () => {
   it("represents Codex truthfully — present, first-class, and not overclaimed", () => {
     /* §22 asks that Codex be "represented correctly", which is NOT the same as NATIVE.
-     * Measured: codex is DISCOVERY_ONLY with zero commands, while ALSO being an AgentType
-     * member. That asymmetry is the interesting fact and is pinned deliberately: having a
-     * registered type does not license a support claim, so a future edit cannot quietly
-     * promote codex to NATIVE by pointing at types.ts. Promotion requires a bootstrapped
-     * extractor and a `--agent codex` command, which HD-01 then enforces. */
+     *
+     * This pinned DISCOVERY_ONLY until 2026-08-25, when codex became genuinely NATIVE:
+     * `CodexExtractor` is bootstrapped, `parseConfigText` now dispatches TOML (it did not,
+     * so `--agent codex` and `--auto` both died on `Invalid JSON: Unexpected token a`), and
+     * `--agent codex` was measured reading a real `~/.codex/config.toml`. The old comment
+     * named exactly that bar — "promotion requires a bootstrapped extractor and a `--agent
+     * codex` command, which HD-01 then enforces" — so this updates the label the fact
+     * changed under, and keeps the claim the test exists to make.
+     *
+     * THE INVARIANT IS UNCHANGED AND IS ASSERTED BELOW, not deleted: AgentType membership
+     * still does not license a support claim. It is now pinned on a host that HAS a
+     * registered type and is deliberately NOT NATIVE, which is a live example rather than
+     * codex's former one — so a future edit still cannot promote a host by pointing at
+     * types.ts alone. */
     const codex = SSOT.hosts.find((h) => h.id === "codex")
     expect(codex, "codex is absent from the host cohort").toBeDefined()
     expect(codex!.vendor).toBe("OpenAI")
-    expect(codex!.supportClass).toBe("DISCOVERY_ONLY")
-    expect(codex!.truthfulCommands, "codex advertises a command it cannot honour").toEqual([])
+    expect(codex!.supportClass).toBe("NATIVE")
+    expect(
+      codex!.truthfulCommands,
+      "codex is NATIVE, so it must advertise the command HD-01 requires",
+    ).toEqual(["calllint scan --agent codex"])
     expect(registeredTypes.has("codex"), "codex is not an AgentType member").toBe(true)
+
+    /* The asymmetry codex used to carry, re-pinned where it is still true. Measured
+     * 2026-08-25: all 13 bootstrapped extractors are NATIVE hosts, one-to-one — so "a host
+     * with a type but no support" no longer exists. The asymmetry survives in a different
+     * shape: `amazon-q`, `antigravity` and `amp` are AgentType members with NO host record
+     * and no extractor at all. Membership in that union is therefore still not a support
+     * claim, and a future edit that promotes one on type membership alone reds here. */
+    const typeOnly = [...registeredTypes].filter((t) => !SSOT.hosts.some((h) => h.id === t))
+    expect(
+      typeOnly.length,
+      "every AgentType member now has a host record, so this test can no longer show that " +
+        "membership alone does not license a support claim — re-pin it on a real case",
+    ).toBeGreaterThan(0)
+    for (const id of typeOnly) {
+      expect(
+        SSOT.hosts.some((h) => h.truthfulCommands.includes(`calllint scan --agent ${id}`)),
+        `${id} is an AgentType member with no host record, yet some host advertises ` +
+          `\`--agent ${id}\` — a command for a harness CallLint does not claim to support`,
+      ).toBe(false)
+    }
 
     const surface = INDEX.surfaces.find((s) => s.id === "codex")
     expect(surface?.type).toBe("agent-harness")
-    expect(surface?.status, "the public label leaked the internal enum").toBe("Guide only")
-    expect(surface?.supportClass).toBe("DISCOVERY_ONLY")
+    expect(surface?.status, "the public label leaked the internal enum").toBe("Auto-detects")
+    expect(surface?.supportClass).toBe("NATIVE")
   })
 
   it("treats DeepSeek as distribution surfaces only, never a security distinction", () => {
@@ -1046,12 +1214,33 @@ describe("§5 — a harness surface carries the fields an agent needs to act", (
   })
 
   it("does not invent a command for a host that has none", () => {
-    /* Codex is the live instance: DISCOVERY_ONLY, zero truthful commands. §7 says a command
-     * must not appear before it works, and this is where that would first be violated. */
-    const codex = harnesses.find((s) => s.id === "codex")
-    expect(codex, "codex is no longer published — repoint this test").toBeTruthy()
-    expect(codex?.calllintSupport?.commands).toEqual([])
-    expect(codex?.discovery?.autoDetected).toBe(false)
+    /* §7 says a command must not appear before it works, and this is where that would first
+     * be violated.
+     *
+     * Codex was the live instance until 2026-08-25, when it became NATIVE with a real
+     * `--agent codex` command. Rather than pin the next single host by name — which would
+     * make this test a queue of hosts awaiting promotion — the claim is now made over EVERY
+     * published harness that declares no support: none of them may carry a command, and the
+     * cohort is asserted non-empty first so an all-NATIVE surface cannot pass this
+     * vacuously. */
+    const unsupported = harnesses.filter(
+      (s) => s.calllintSupport?.supportClass !== "NATIVE",
+    )
+    expect(
+      unsupported.length,
+      "every published harness now claims NATIVE support, so this control has nothing to " +
+        "check — re-pin it on a real case or rewrite the premise",
+    ).toBeGreaterThan(0)
+
+    for (const s of unsupported) {
+      expect(
+        s.calllintSupport?.commands,
+        `${s.id}: ${s.calllintSupport?.supportClass} yet publishes a command`,
+      ).toEqual([])
+      expect(s.discovery?.autoDetected, `${s.id}: not NATIVE yet claims auto-detection`).toBe(
+        false,
+      )
+    }
   })
 })
 

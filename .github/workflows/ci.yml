@@ -51,6 +51,11 @@ jobs:
       - name: Test
         run: pnpm test
 
+      # Gate S1/S2's current census is a generated claim. Keep the committed
+      # Markdown in lockstep with the retained snapshot and served index.
+      - name: Gate S1/S2 current census drift
+        run: pnpm gate:census
+
       - name: Evidence audit
         run: pnpm audit:evidence
 
@@ -112,7 +117,7 @@ jobs:
       - name: Agent, human + crawler surface contract
         run: pnpm check:agent-surface
 
-      - name: Harness distribution invariants (HD-01..HD-08)
+      - name: Harness distribution invariants (HD-01..HD-10)
         run: pnpm check:harness-distribution
 
       - name: Published JSON Schema contract
@@ -207,6 +212,21 @@ jobs:
       # unparseable, and a text-matching reader cannot see that (control #177).
       - name: "Gate S0 (regression: assertions + cohort ratchet)"
         run: pnpm gate:s0:regression
+
+      # Gate S1's regression mode, and the reason it exists at all is that the cohort
+      # crossed S1's 100-record threshold (19 → 100 → 150, ADR 0086 auto-growth) with no
+      # gate on the other side. Nothing red, because there was nothing to red — the seven
+      # measures new15 says to take at 100 were never taken.
+      #
+      # NOT `--gate`: four of the seven measures have no data source today (the compiler
+      # store is empty in all ten tables), so that mode REFUSES and exits 2 by design.
+      # Wiring it would pin CI red for a reason no PR under review can clear — the same
+      # hazard the Gate S0 comment above names. `--regression` enforces the three
+      # measures that have committed bytes to read, plus a served-vs-committed floor.
+      # Quoted for the same reason as the step above: an unquoted `: ` in this scalar
+      # makes the whole file unparseable.
+      - name: "Gate S1 (regression: served-cohort completeness + page trio)"
+        run: pnpm gate:s1:regression
 
       - name: Package smoke (shipped artifact)
         run: pnpm smoke
@@ -346,8 +366,9 @@ jobs:
         run: |
           if [ "${{ needs.ledger-authenticity.result }}" != "success" ]; then
             echo "'ledger-authenticity' result was '${{ needs.ledger-authenticity.result }}' — failing the gate."
-            echo "A ledger entry names a commit this branch never had, or a stored document does not match its commit."
-            echo "After a squash merge, reseat the newest entry: pnpm ledger:presentation:reseat"
+            echo "Inspect the failed step in ledger-authenticity before choosing a repair."
+            echo "This job includes ledger validation, Gate S0 cohort identity, and Security-semantic diff checks."
+            echo "Reseat a ledger only if its validation step reports a commit or stored-document mismatch."
             exit 1
           fi
-          echo "Deploy ledger passed the git authenticity layer on a full clone."
+          echo "Ledger, cohort identity, and security-semantic checks passed on a full clone."

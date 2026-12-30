@@ -44,9 +44,12 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { parse as parseYAML } from 'yaml'
+import { normalizeBody, UNCOVERED_CHURN } from './lib/normalize-body.mjs'
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url))
 const MANIFEST = 'scripts/distribution-sources.json'
+const WATCH_LIST = 'artifacts/distribution/agent-harness-watch-list.yml'
 const ARTIFACT = 'artifacts/distribution-watch/official-sources.json'
 const TIMEOUT_MS = 15000
 
@@ -127,13 +130,68 @@ for (const feed of candidateFeeds) {
 }
 
 /*
+ * ─────────────────────────────────────────────────────────────────────────────────────────
+ * THE THIRD KIND: `HARNESS_RELEASE_FEED`, FROM A HAND-MAINTAINED YAML RATHER THAN THE SSOT
+ * ─────────────────────────────────────────────────────────────────────────────────────────
+ * The two kinds above answer "did a vendor change what they SAY". This one answers "did a
+ * harness SHIP" — a different question with a different signal. A release feed moves every
+ * few days on the active harnesses (Codex, gemini-cli and qwen-code publish nightlies), so
+ * a BODY change here is expected traffic, not news; what is worth a human's attention is a
+ * feed going 404 or redirecting, which means a repo moved and an extractor's assumptions
+ * may have moved with it. Four of the twelve entries were already wrong when the list was
+ * written — `sst/opencode` had moved to `anomalyco/opencode`, `getcursor/cursor` to
+ * `cursor/cursor`, `stackblitz-labs/kiro` never existed, and the Qwen URL pointed at the
+ * model weights instead of the CLI.
+ *
+ * WHY A SEPARATE FILE, AND WHY NOT GENERATED. `scripts/distribution-sources.json` is a
+ * projection of `apps/web/data/distribution-surfaces.json` and carries the banner "Do not
+ * hand-edit"; release feeds are not a published distribution fact and have no place in the
+ * SSOT. Keeping them in a committed YAML makes adding a watch target a reviewable commit
+ * rather than a config flag, which is what bounds this stage: the job polls exactly the
+ * listed URLs and never follows a link out of one. That is the same read-only stance
+ * new18 §86 fixes for the two kinds above (§22 was a miscitation, corrected 2026-08-25).
+ *
+ * The list is OPTIONAL by design. If the file is absent the two SSOT-backed kinds still run
+ * — but an unparseable or empty-when-present list fails, because "I could not read my own
+ * watch list" is this script's own job failing, not a vendor being down.
+ */
+const watchListAbs = path.join(repoRoot, WATCH_LIST)
+let watches = []
+if (existsSync(watchListAbs)) {
+  let watchDoc
+  try {
+    watchDoc = parseYAML(readFileSync(watchListAbs, 'utf8'))
+  } catch (error) {
+    die(`${WATCH_LIST} is not parseable YAML`, error.message)
+  }
+  watches = Array.isArray(watchDoc?.watches) ? watchDoc.watches : []
+  if (watches.length === 0) {
+    die(
+      `${WATCH_LIST} exists but declares zero watches`,
+      'Release-feed observation would report a silent 0 while the job still exited 0.',
+    )
+  }
+  for (const watch of watches) {
+    if (!watch?.url || !watch?.name) {
+      die(`${WATCH_LIST} has an entry missing \`name\` or \`url\``, JSON.stringify(watch))
+    }
+    urls.push({
+      kind: 'HARNESS_RELEASE_FEED',
+      hostId: watch.name,
+      url: watch.url,
+      watchFor: 'new harness release; a 404 or redirect means the feed moved',
+    })
+  }
+}
+
+/*
  * Anti-vacuity for the half just added, with its own denominator. `sources.length === 0`
  * above cannot detect this: it stayed green through the entire period in which candidate
  * discovery observed nothing. A feed declared in the SSOT but contributing no URL means the
  * discovery stage is again unable to see its subject, so it fails rather than reporting a
  * silent 0.
  */
-const feedUrlCount = urls.length - hostUrlCount
+const feedUrlCount = urls.filter((u) => u.kind === 'CANDIDATE_FEED').length
 if (candidateFeeds.length > 0 && feedUrlCount === 0) {
   die(
     `${MANIFEST} declares ${candidateFeeds.length} candidate feed(s) but zero of them contribute a URL`,
@@ -141,54 +199,80 @@ if (candidateFeeds.length > 0 && feedUrlCount === 0) {
   )
 }
 
+const releaseFeedUrlCount = urls.filter((u) => u.kind === 'HARNESS_RELEASE_FEED').length
+
 const sha256 = (input) => createHash('sha256').update(input).digest('hex')
 
 /**
  * One GET, with every failure mode mapped to an observation rather than a throw. `redirect`
  * is followed because a vendor moving a doc to a new path is the ordinary case and the final
  * URL is itself worth recording.
+ *
+ * Network-level connect failures are retried twice with 1.5s/3s backoff, since a vendor page
+ * being intermittently reachable is different from being down. HTTP-level errors (404, 500)
+ * are data and are NOT retried. The attempt count is recorded so a reader can see the effort.
  */
 const observe = async ({ kind, hostId, url, watchFor }) => {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS)
-  try {
-    const response = await fetch(url, {
-      redirect: 'follow',
-      signal: controller.signal,
-      headers: { 'user-agent': 'calllint-distribution-watch (+https://calllint.com)' },
-    })
-    const body = await response.text()
-    return {
-      kind,
-      hostId,
-      url,
-      watchFor,
-      reachable: true,
-      status: response.status,
-      finalUrl: response.url === url ? null : response.url,
-      etag: response.headers.get('etag'),
-      lastModified: response.headers.get('last-modified'),
-      bodySha256: sha256(body),
-      bodyBytes: body.length,
+  const backoff = [0, 1500, 3000] // first attempt + 2 retries
+  for (let attempt = 0; attempt < backoff.length; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, backoff[attempt]))
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS)
+    try {
+      const response = await fetch(url, {
+        redirect: 'follow',
+        signal: controller.signal,
+        headers: { 'user-agent': 'calllint-distribution-watch (+https://calllint.com)' },
+      })
+      const body = await response.text()
+      const normalized = normalizeBody(body)
+      return {
+        kind,
+        hostId,
+        url,
+        watchFor,
+        reachable: true,
+        status: response.status,
+        finalUrl: response.url === url ? null : response.url,
+        etag: response.headers.get('etag'),
+        lastModified: response.headers.get('last-modified'),
+        bodySha256: sha256(body),
+        // The raw hash above is NEVER dropped — a reader must always be able to see that the
+        // bytes moved. This second hash is what the BODY comparison uses, so a per-request
+        // token cannot masquerade as a product change. See scripts/lib/normalize-body.mjs for
+        // the measurement that licenses each rule.
+        bodyNormalizedSha256: sha256(normalized.text),
+        normalizationApplied: normalized.applied,
+        bodyBytes: body.length,
+        observeAttempts: attempt + 1,
+      }
+    } catch (error) {
+      // A connect-level error may be transient. An HTTP status (404, 500) is data and the
+      // catch block never sees it. So we retry here only for network flakes (DNS, TCP, TLS).
+      if (attempt === backoff.length - 1) {
+        // Final attempt failed — record it as unreachable.
+        return {
+          kind,
+          hostId,
+          url,
+          watchFor,
+          reachable: false,
+          status: null,
+          finalUrl: null,
+          etag: null,
+          lastModified: null,
+          bodySha256: null,
+          bodyNormalizedSha256: null,
+          normalizationApplied: [],
+          bodyBytes: null,
+          unreachableReason: error.name === 'AbortError' ? `timeout after ${TIMEOUT_MS}ms` : error.message,
+          observeAttempts: attempt + 1,
+        }
+      }
+      // else: transient failure, will retry after backoff
+    } finally {
+      clearTimeout(timer)
     }
-  } catch (error) {
-    // Deliberately an observation, not a failure. See the header comment.
-    return {
-      kind,
-      hostId,
-      url,
-      watchFor,
-      reachable: false,
-      status: null,
-      finalUrl: null,
-      etag: null,
-      lastModified: null,
-      bodySha256: null,
-      bodyBytes: null,
-      unreachableReason: error.name === 'AbortError' ? `timeout after ${TIMEOUT_MS}ms` : error.message,
-    }
-  } finally {
-    clearTimeout(timer)
   }
 }
 
@@ -220,18 +304,19 @@ if (previous) {
 }
 
 if (offline) {
-  console.log(`• --offline: ${urls.length} URL(s) from ${MANIFEST} were NOT fetched.`)
+  console.log(`• --offline: ${urls.length} URL(s) were NOT fetched.`)
   console.log(
     `  Manifest shape verified (${sources.length} host source(s) → ${hostUrlCount} URL(s), ` +
       `${candidateFeeds.length} candidate feed(s) → ${feedUrlCount} URL(s)); ` +
+      `watch list ${watches.length} entr(ies) → ${releaseFeedUrlCount} URL(s); ` +
       'no observation was made or written.',
   )
   process.exit(0)
 }
 
 console.log(
-  `Observing ${urls.length} vendor source(s) named in ${MANIFEST} ` +
-    `(${hostUrlCount} host, ${feedUrlCount} candidate-feed) …`,
+  `Observing ${urls.length} source(s) — ${hostUrlCount} host + ${feedUrlCount} candidate-feed ` +
+    `from ${MANIFEST}, ${releaseFeedUrlCount} release-feed from ${WATCH_LIST} …`,
 )
 const observations = await Promise.all(urls.map(observe))
 
@@ -248,6 +333,8 @@ const observations = await Promise.all(urls.map(observe))
  * candidate feed licenses recording candidate evidence and nothing more.
  */
 const changes = []
+/** Raw-byte differences that normalization explained away. Recorded, never reported as change. */
+const suppressed = []
 for (const now of observations) {
   const before = previousByUrl.get(now.url)
   const at = { url: now.url, hostId: now.hostId, sourceKind: now.kind }
@@ -266,11 +353,34 @@ for (const now of observations) {
     })
   }
   if (before.bodySha256 && now.bodySha256 && before.bodySha256 !== now.bodySha256) {
-    changes.push({
-      ...at,
-      kind: 'BODY',
-      detail: `sha256 ${before.bodySha256.slice(0, 12)} → ${now.bodySha256.slice(0, 12)}`,
-    })
+    // The raw bytes moved. Whether that is REPORTABLE is decided on the normalized hash, so
+    // a rotated request-id does not read as a product change. Three cases, all explicit:
+    if (before.bodyNormalizedSha256 == null) {
+      // A baseline written before this field existed (or restored from an old Actions
+      // artifact) cannot be compared normalized. Reporting "no change" here would recreate
+      // the defect this watcher's own tests document — a missing baseline and a quiet week
+      // spelled identically. So it degrades LOUDLY and falls back to the raw comparison.
+      changes.push({
+        ...at,
+        kind: 'BODY',
+        detail:
+          `sha256 ${before.bodySha256.slice(0, 12)} → ${now.bodySha256.slice(0, 12)} ` +
+          `(baseline predates normalization — compared RAW, so this may be per-request noise)`,
+      })
+    } else if (before.bodyNormalizedSha256 !== now.bodyNormalizedSha256) {
+      changes.push({
+        ...at,
+        kind: 'BODY',
+        detail: `sha256 ${before.bodyNormalizedSha256.slice(0, 12)} → ${now.bodyNormalizedSha256.slice(0, 12)} (normalized)`,
+      })
+    } else {
+      // Raw differs, normalized does not: measured per-request churn. Recorded so the
+      // suppression is auditable, but NOT a reportable change.
+      suppressed.push({
+        ...at,
+        detail: `raw sha256 moved, normalized identical; stripped: ${now.normalizationApplied.join(', ') || 'none'}`,
+      })
+    }
   }
   if (now.finalUrl && before.finalUrl !== now.finalUrl) {
     changes.push({ ...at, kind: 'REDIRECT', detail: `now resolves to ${now.finalUrl}` })
@@ -309,11 +419,36 @@ writeFileSync(
         'CANDIDATE_FEED observations are evidence that an untracked harness may exist. They are never authority ' +
         'over an existing host support class, and never a support claim. Human review decides; admission is ' +
         'DEFERRED or DISCOVERY_ONLY only.',
-      describes: { manifest: MANIFEST, release: manifest.describes?.release ?? null },
+      /*
+       * `kind: "HARNESS_RELEASE_FEED"` entries answer "did a harness ship", not "did a vendor
+       * change what they say". A BODY change is ordinary traffic on a nightly publisher and
+       * licenses nothing on its own; a STATUS or REDIRECT change is the load-bearing signal,
+       * because it means the feed moved and an extractor's config-path assumptions may have
+       * moved too. Verifying that is a human's job — this file only records what returned.
+       */
+      releaseFeedPolicy:
+        'HARNESS_RELEASE_FEED observations record that a harness release page moved. A BODY change on a nightly ' +
+        'publisher is expected and licenses no edit. A STATUS or REDIRECT change means the feed relocated: a human ' +
+        'checks whether the harness config path changed, and updates the extractor and the watch list by commit.',
+      /*
+       * BODY is decided on `bodyNormalizedSha256`, not `bodySha256`. Both are recorded, so a
+       * suppression is always auditable: `suppressedBodyChurn` lists every URL whose raw bytes
+       * moved while the normalized bytes did not, naming the rules that fired.
+       */
+      normalizationPolicy:
+        'Each stripped token class was measured to differ between two fetches of the same URL 1.5s apart, an ' +
+        'interval in which no product change can occur — so removing it is a fact about the transport, not a ' +
+        'judgement about content. The raw hash is never dropped. Churn that cannot be normalized without ' +
+        'executing JavaScript is declared in uncoveredChurn, not hidden.',
+      uncoveredChurn: UNCOVERED_CHURN,
+      suppressedBodyChurn: suppressed,
+      describes: { manifest: MANIFEST, watchList: WATCH_LIST, release: manifest.describes?.release ?? null },
       counts: {
         hostSourceUrls: hostUrlCount,
         candidateFeedUrls: feedUrlCount,
         candidateFeeds: candidateFeeds.length,
+        harnessReleaseFeedUrls: releaseFeedUrlCount,
+        harnessWatches: watches.length,
       },
       observations: observations.sort((a, b) => a.url.localeCompare(b.url)),
     },
@@ -343,6 +478,34 @@ console.log(
     '— evidence only; §86 permits no support claim, no submission',
 )
 
+/*
+ * Printed unconditionally for the same reason as the candidate line above: a silent stage and
+ * an absent stage read identically, and that is how the candidate half went unobserved for its
+ * whole existence. An unreachable release feed is called out by name — that is the signal this
+ * kind exists for, and it is the one case here where a human has something to do.
+ */
+const releaseObs = observations.filter((o) => o.kind === 'HARNESS_RELEASE_FEED')
+const releaseReachable = releaseObs.filter((o) => o.reachable && o.status >= 200 && o.status < 300).length
+console.log(
+  `    harness release feeds: ${releaseObs.length} URL(s) observed, ${releaseReachable} returning 2xx ` +
+    `— from ${WATCH_LIST}; polled as listed, never crawled beyond`,
+)
+if (releaseObs.length === 0) {
+  console.log(`      none listed — ${WATCH_LIST} is absent, so no harness ship signal was observed`)
+}
+
+/*
+ * Printed in BOTH branches below, before the change list and before the silent exit. A run
+ * that suppressed 11 churning URLs and a run that fetched 11 byte-identical pages are
+ * different facts, and "no change" alone spells them the same way. One line, always.
+ */
+if (suppressed.length > 0) {
+  console.log('')
+  console.log(`  ${suppressed.length} raw body change(s) suppressed as measured per-request churn:`)
+  for (const s of suppressed) console.log(`    [BODY:noise] ${s.hostId ?? '—'}  ${s.url}  ${s.detail}`)
+  console.log(`  Raw hashes are still recorded in ${ARTIFACT} under suppressedBodyChurn.`)
+}
+
 if (changes.length === 0) {
   // §19: "No change: silent."
   console.log('')
@@ -353,8 +516,12 @@ if (changes.length === 0) {
 console.log('')
 console.log(`• ${changes.length} change(s) against the previous snapshot:`)
 for (const c of changes) {
-  const tag = c.sourceKind === 'CANDIDATE_FEED' ? 'candidate' : 'host'
-  console.log(`    [${c.kind}] (${tag}) ${c.hostId ?? '—'}  ${c.url}  ${c.detail}`)
+  const label = {
+    HOST_SOURCE: 'host',
+    CANDIDATE_FEED: 'candidate',
+    HARNESS_RELEASE_FEED: 'release',
+  }[c.sourceKind]
+  console.log(`    [${c.kind}] (${label || c.sourceKind}) ${c.hostId ?? '—'}  ${c.url}  ${c.detail}`)
 }
 console.log('')
 console.log(`  Recorded in ${ARTIFACT}. §19 forbids acting on this automatically: no external PR, no`)

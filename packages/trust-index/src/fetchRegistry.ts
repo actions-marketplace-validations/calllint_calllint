@@ -47,6 +47,45 @@ export const CUMULATIVE_COVERAGE_STEP = 50
 export const CUMULATIVE_COVERAGE_CEILING = 500
 
 /**
+ * The cap that produced a COMMITTED cohort of `count` entries — the served cohort cap at HEAD.
+ *
+ * WHY THIS EXISTS. Before the Cumulative Coverage Amendment, `DEFAULT_MAX_ENTRIES` *was* the cap:
+ * one constant, and every guard that needed "today's cap" read it. The Amendment made the cap a
+ * FUNCTION of the previous run (`resolveMaxEntries`: `min(CEILING, max(DEFAULT, prev + STEP))`) and
+ * demoted this constant to the curve's STARTING POINT. Four assertions kept reading the constant,
+ * so at cohort 150 they were handed 100 — and each failed honestly, reporting that the cap it was
+ * given could not have produced the cohort it was measuring. `headroom` went to -50 and the probes
+ * it feeds would have silently constructed cohorts SMALLER than the committed one; the overlap
+ * scan's bound went negative and its loop stopped executing. A guard reading a number that is no
+ * longer its subject is this repo's dominant fault class, not a cosmetic drift (ADR 0091).
+ *
+ * WHAT IT RETURNS. The smallest growth-curve point at or above `count`. The curve is
+ * `DEFAULT_MAX_ENTRIES + k * CUMULATIVE_COVERAGE_STEP`, clamped at the ceiling. Since ingestion
+ * only ever commits a cohort produced by exactly such a cap, the point at or above `count` IS the
+ * cap that produced it — no snapshot field required, which is why this is a derivation and not a
+ * schema change (a new `maxEntries` key would move the snapshot bytes, and those bytes feed
+ * `artifactDigest`/`pageDigest`).
+ *
+ * NOT A LOOSENING. `servedCohortCap(DEFAULT_MAX_ENTRIES) === DEFAULT_MAX_ENTRIES`, so in the
+ * pre-Amendment regime every caller reads exactly what it read before: this generalizes the READER
+ * and leaves all four assertions at full strength. Asserted directly, at that boundary, in
+ * `tests/invariants/cohort-cap-derivation.invariants.test.ts`.
+ *
+ * ABOVE THE CEILING it returns `count` unchanged. A manual override may commit more than 500
+ * (Amendment Case 4), and clamping to 500 there would hand a guard a cap BELOW the cohort — the
+ * exact failure this function exists to remove, reintroduced at the one boundary an operator
+ * reaches by hand.
+ */
+export function servedCohortCap(count: number): number {
+  if (!Number.isInteger(count) || count < 0) {
+    throw new RangeError(`servedCohortCap needs a non-negative integer cohort count, got ${count}`)
+  }
+  if (count >= CUMULATIVE_COVERAGE_CEILING) return count
+  const steps = Math.max(0, Math.ceil((count - DEFAULT_MAX_ENTRIES) / CUMULATIVE_COVERAGE_STEP))
+  return Math.min(CUMULATIVE_COVERAGE_CEILING, DEFAULT_MAX_ENTRIES + steps * CUMULATIVE_COVERAGE_STEP)
+}
+
+/**
  * Names the cohort slice must never evict, in the REGISTRY'S OWN KEY SPACE (reverse-DNS,
  * with the `/`). ADR 0075.
  *
@@ -183,6 +222,35 @@ function normalizeRemotes(raw: unknown): SnapshotRemote[] {
 
 const OFFICIAL_META = "io.modelcontextprotocol.registry/official"
 
+/**
+ * An email-like token in upstream free text. Byte-identical to `claim.ts:79` and to
+ * `check-public-copy.mjs:439` — the guard this redaction exists to satisfy. Three copies of one
+ * regex is deliberate: each is a defense at a different plane (store, boundary, served bytes), and
+ * a shared import would let one edit silently retire all three.
+ */
+const EMAIL_LIKE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g
+
+/**
+ * Strip email-like tokens from upstream free text.
+ *
+ * WHY THIS EXISTS (2026-09-01, ADR 0096). `toSnapshotEntry` has claimed "the PII-free subset" since
+ * commit one, and the module docblock says it drops "publisher contact" — true of the FIELDS it
+ * selects, and false of their CONTENTS. `description` is upstream free text and was copied verbatim,
+ * so a publisher who writes their address into the description walked it straight onto a served page.
+ *
+ * `ai.byteray/byteray-mcp` did exactly that ("… invite: hi@byteray.ai") and `check:public-copy` #17
+ * caught it on the served bytes — the last guard before publication, and the only one that could
+ * still see it. Selecting a PII-free field set is not the same as producing PII-free values; the
+ * docblock asserted the second while implementing the first.
+ *
+ * Redacted rather than dropped: the description is the page's only human-readable summary, and
+ * discarding it to remove one token would degrade 199 clean pages' worth of surface to defend
+ * against a rare one. The marker is visible so the redaction is auditable rather than silent.
+ */
+function redactPii(text: string): string {
+  return text.replace(EMAIL_LIKE, "[contact redacted]")
+}
+
 /** Keep only active + isLatest entries; normalize to the PII-free subset. */
 function toSnapshotEntry(item: RawItem): SnapshotEntry | null {
   const s = item.server
@@ -192,7 +260,7 @@ function toSnapshotEntry(item: RawItem): SnapshotEntry | null {
   if (str(meta?.status) !== "active" || meta?.isLatest !== true) return null
   return {
     name,
-    description: str(s?.description) ?? "",
+    description: redactPii(str(s?.description) ?? ""),
     version: str(s?.version),
     repositoryUrl: str(s?.repository?.url),
     packages: normalizePackages(s?.packages),

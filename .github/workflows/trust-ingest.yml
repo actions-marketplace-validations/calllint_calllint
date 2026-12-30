@@ -14,9 +14,10 @@ name: trust-ingest
 
 on:
   schedule:
-    # Weekly, Monday 06:17 UTC. Off the hour to avoid the cron stampede; weekly
-    # because the cohort is small and each run needs human review before it ships.
+    # Weekly incremental sync, Monday 06:17 UTC. Off the hour to avoid the cron stampede.
     - cron: "17 6 * * 1"
+    # Monthly full reconciliation. It catches records missed by the incremental overlap window.
+    - cron: "17 6 1 * *"
   workflow_dispatch:
     # The operator's knobs, wired to the three `resolve*` readers in `refreshSnapshot.ts`.
     #
@@ -48,6 +49,14 @@ on:
         required: false
         type: string
         default: ""
+      sync_mode:
+        description: "Source sync mode. Scheduled runs are incremental except for the monthly full reconciliation."
+        required: false
+        type: choice
+        options:
+          - incremental
+          - full
+        default: incremental
 
 # Least privilege: write a branch + open a PR. No broader scope; no deploy secrets.
 permissions:
@@ -70,13 +79,32 @@ jobs:
     # and `assertMirrorComplete` never runs. That is the one truncation this repo's fail-closed
     # guard cannot see, so the budget it is argued against must be EXPLICIT here and not inherited.
     #
-    # 300 min against a measured full walk of 7090s ≈ 118 min (653 pages, 65_235 records,
-    # 2026-08-04) — ~2.5x the measurement, and below GitHub's 360-min job maximum so the number is
-    # ours rather than the platform's. Left implicit, the job would inherit exactly that 360, i.e.
-    # the ceiling would be argued against a limit no line in this repo states.
-    timeout-minutes: 300
+    # The full source walk is split into durable 25-minute windows. This limit bounds each runner
+    # invocation, including local generation and gates, instead of allowing one registry read to
+    # occupy a runner for up to five hours.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v6
+
+      # The database is the incremental checkpoint. Restore only a completed run's cache;
+      # failed or cancelled jobs never reach the save step below and therefore cannot poison it.
+      - name: Restore trust ingest state
+        id: trust-ingest-state
+        uses: actions/cache/restore@v4
+        with:
+          path: packages/trust-index/.var/calllint-adoption-index
+          key: trust-ingest-state-v2-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('pnpm-lock.yaml', 'packages/adoption-index/migrations/**') }}-${{ github.run_id }}
+          restore-keys: |
+            trust-ingest-state-v2-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('pnpm-lock.yaml', 'packages/adoption-index/migrations/**') }}-
+
+      - name: Restore resumable registry download
+        id: registry-download-state
+        uses: actions/cache/restore@v4
+        with:
+          path: packages/trust-index/.var/registry-download
+          key: trust-registry-download-v1-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.run_id }}
+          restore-keys: |
+            trust-registry-download-v1-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('pnpm-lock.yaml') }}-
 
       # ONE instant for the whole ingest, computed once and shared by every step below.
       #
@@ -97,13 +125,117 @@ jobs:
 
       - uses: actions/setup-node@v6
         with:
-          node-version: 24
+          # Keep scheduled trust jobs on the repository-supported Node 20 runtime.
+          node-version: 20
           cache: pnpm
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Select source reconciliation mode
+        id: source-mode
+        shell: bash
+        run: |
+          mode="${{ github.event.inputs.sync_mode || '' }}"
+          if [ -z "$mode" ]; then
+            if [ "${{ github.event.schedule }}" = "17 6 1 * *" ]; then
+              mode=full
+            else
+              mode=incremental
+            fi
+          fi
+          state_db="packages/trust-index/.var/calllint-adoption-index/db/adoption-index.sqlite"
+          manifest="packages/trust-index/.var/registry-download/manifest.json"
+          if [ -f "$manifest" ] && [ "$(node -e 'const m=require("./packages/trust-index/.var/registry-download/manifest.json"); process.stdout.write(String(m.complete === false))')" = true ]; then
+            mode=full
+            echo "resuming an incomplete durable registry download"
+          elif [ ! -f "$state_db" ]; then
+            mode=full
+            echo "no completed trust checkpoint; starting resumable full bootstrap"
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "download_needed=$([ "$mode" = full ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "source reconciliation mode: $mode"
+
+      - name: Require a completed checkpoint for incremental sync
+        if: ${{ steps.source-mode.outputs.mode == 'incremental' }}
+        shell: bash
+        run: |
+          state_db="packages/trust-index/.var/calllint-adoption-index/db/adoption-index.sqlite"
+          if [ ! -f "$state_db" ]; then
+            echo "::error::Incremental trust ingest requires a completed checkpoint cache. Dispatch this workflow once with sync_mode=full to bootstrap it, then scheduled incremental runs will resume from that checkpoint."
+            exit 1
+          fi
+          echo "completed trust ingest checkpoint found: $state_db"
+
+      - name: Download full registry in a bounded resumable window
+        id: registry-download
+        if: ${{ steps.source-mode.outputs.download_needed == 'true' }}
+        env:
+          TRUST_REGISTRY_DOWNLOAD_DIR: packages/trust-index/.var/registry-download
+          TRUST_REGISTRY_DOWNLOAD_BUDGET_MINUTES: 25
+        run: pnpm --filter @calllint/trust-index download-registry
+
+      - name: Inspect durable registry download progress
+        if: ${{ always() && steps.source-mode.outputs.download_needed == 'true' && steps.registry-download.outcome != 'cancelled' }}
+        id: registry-download-manifest
+        shell: bash
+        run: |
+          dir="packages/trust-index/.var/registry-download"
+          if [ ! -f "$dir/manifest.json" ]; then
+            echo "No durable registry manifest was written; nothing to cache."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "present=true" >> "$GITHUB_OUTPUT"
+          if [ "${{ steps.registry-download.outputs.complete }}" = "true" ]; then
+            echo "Registry download completed; no resumable registry cache is needed."
+          else
+            echo "Registry download is incomplete; the next run can restore and resume it."
+          fi
+      - name: Save resumable registry cache
+        if: ${{ always() && steps.source-mode.outputs.download_needed == 'true' && steps.registry-download.outcome != 'cancelled' && steps.registry-download.outputs.complete != 'true' && steps.registry-download-manifest.outputs.present == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: packages/trust-index/.var/registry-download
+          key: trust-registry-download-v1-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.run_id }}
+
+      - name: Build — `eval:phase-2.4:gates:write` below drives the real binary
+        if: ${{ steps.registry-download.outputs.complete != 'false' }}
+        # THE STEP WHOSE ABSENCE KILLED TWO CONSECUTIVE SCHEDULED INGESTS.
+        #
+        # Runs 32004879519 (2026-08-17) and 32700871694 (2026-08-24) both failed here-but-one-step-later,
+        # at "Refresh the derived phase-2.4 artifacts", with:
+        #
+        #   missing apps/cli/dist/index.js — run `pnpm build` first (Gates 2.4-D/E drive the real binary)
+        #   ELIFECYCLE  Command failed with exit code 2.
+        #
+        # `phase-2.4-gates.ts:84` resolves `apps/cli/dist/index.js` and exits 2 when it is absent
+        # (:1045). `dist/` is gitignored, so a fresh runner never has it — this workflow had NO `pnpm
+        # build` at all (measured: `grep -c "pnpm build"` = 0). ADR 0089 added the refresh step and its
+        # invariant test asserted the writers were INVOKED; neither asserted they could RUN. That is
+        # this repo's dominant fault class one level up: a guard that cannot observe its subject, here a
+        # guard observing invocation while the thing that fails is the precondition.
+        #
+        # The cost was not the red run, it was the SILENCE after it: the failing step sits BEFORE "Open
+        # a PR with the refreshed snapshot + pages", so two weeks of scheduled ingests mirrored the
+        # registry, baked the tree, and threw all of it away without opening a PR. The cohort stayed
+        # frozen at 100 entries and the 100→150 growth in `refreshSnapshot.ts` never got a chance to
+        # apply. A pipeline that fails after its expensive half and before its only output is
+        # indistinguishable from a quiet week.
+        #
+        # PLACED HERE, NOT NEXT TO THE STEP THAT NEEDS IT, for two reasons:
+        #   1. It is `ci.yml`'s order (build at :122, phase-2.4 checks from :154), and the refresh step
+        #      exists precisely to reproduce what `ci.yml` will check on the resulting PR.
+        #   2. It fails in ~2 minutes instead of after a ~2-hour registry mirror. A broken build
+        #      discovered at minute 130 costs the whole ingest; discovered here it costs nothing.
+        #
+        # Writes only into gitignored `dist/` (measured: tree stays clean after `pnpm build`), so it
+        # cannot contribute bytes to the PR this workflow opens.
+        run: pnpm build
+
       - name: Ingest — mirror the registry, project + retain the snapshot, report the change
+        if: ${{ steps.registry-download.outputs.complete != 'false' }}
         # The caps are LEFT TO THE DEFAULTS on purpose. `DEFAULT_MIRROR_MAX_ENTRIES` (100_000) and
         # `DEFAULT_MAX_PAGES` (1000) are argued from a walk of the live source that ran to
         # EXHAUSTION (653 pages / 65_235 records / 7090s, 2026-08-04) and against this job's
@@ -124,9 +256,22 @@ jobs:
           TRUST_INGEST_MAX_ENTRIES: ${{ github.event.inputs.max_entries || '' }}
           TRUST_INGEST_MIRROR_MAX_ENTRIES: ${{ github.event.inputs.mirror_max_entries || '' }}
           TRUST_INGEST_MIRROR_MAX_PAGES: ${{ github.event.inputs.mirror_max_pages || '' }}
+          TRUST_INGEST_SYNC_MODE: ${{ steps.source-mode.outputs.mode }}
+          TRUST_REGISTRY_REPLAY_DIR: ${{ steps.registry-download.outputs.complete == 'true' && 'packages/trust-index/.var/registry-download' || '' }}
         run: pnpm ingest:trust-index
 
+      # Persist immediately after ingest commits a completed source checkpoint. Later bake,
+      # preflight, or PR failures must not make the next run repeat the full registry mirror.
+      # A failed or cancelled ingest never reaches this step; unique keys keep older good state.
+      - name: Save completed trust ingest state
+        if: ${{ success() && steps.registry-download.outputs.complete != 'false' }}
+        uses: actions/cache/save@v4
+        with:
+          path: packages/trust-index/.var/calllint-adoption-index
+          key: trust-ingest-state-v2-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('pnpm-lock.yaml', 'packages/adoption-index/migrations/**') }}-${{ github.run_id }}
+
       - name: Resolve evidence — identity-only resolution of remote endpoints (ADR 0050)
+        if: ${{ steps.registry-download.outputs.complete != 'false' }}
         # The SECOND (and last) network step. Reads the retained registry snapshot,
         # runs the read-only P1 resolvers over each remote endpoint (INV1: no exec,
         # no probe), and freezes the results into a retained evidence snapshot
@@ -134,6 +279,7 @@ jobs:
         run: pnpm resolve-evidence:trust-index
 
       - name: Project the adoption index — purely, from the committed snapshot (ADR 0061 §8.1)
+        if: ${{ steps.registry-download.outputs.complete != 'false' }}
         # NOT a network step, and it does NOT open the compiler's database. `--from-snapshot` makes
         # the committed artifact a pure function of committed bytes, stamped `snapshot.fetchedAt`,
         # so anyone can re-derive it and byte-compare. The bake below then reads that committed file
@@ -159,11 +305,13 @@ jobs:
         run: pnpm project-adoption-index:trust-index
 
       - name: Re-bake with evidence — refine remote UNKNOWN verdicts (ADR 0050)
+        if: ${{ steps.registry-download.outputs.complete != 'false' }}
         # Pure re-bake: reads BOTH committed snapshots and refines remote UNKNOWN
         # pages to REVIEW where identity resolved cleanly. No network, no clock.
         run: pnpm bake:trust-index
 
       - name: Sync the MCP server's bundled data from the freshly baked tree
+        if: ${{ steps.registry-download.outputs.complete != 'false' }}
         # THE STEP THAT DID NOT EXIST, AND WHOSE ABSENCE WAS PAID FOR BY HAND.
         #
         # Two committed files under `packages/calllint-mcp/src/data/` must be byte-identical to what
@@ -185,6 +333,7 @@ jobs:
         run: pnpm sync:mcp-bundle
 
       - name: Refresh the derived phase-2.4 artifacts from the freshly baked tree
+        if: ${{ steps.registry-download.outputs.complete != 'false' }}
         # THE SAME DEFECT AS THE STEP ABOVE, ONE CLASS WIDER — and the step above did not fix it.
         #
         # `sync:mcp-bundle` was added (ADR 0087) for the two files under `packages/calllint-mcp/src/data/`.
@@ -216,15 +365,141 @@ jobs:
         # its absence, so this list and that test cannot drift apart.
         run: pnpm eval:phase-2.4:write && pnpm eval:phase-2.4:gates:write && pnpm audit:presentation:write && pnpm audit:presentation:lock:write && pnpm audit:preview:write
 
+      - name: Refresh the generated Gate S1/S2 current census
+        if: ${{ steps.registry-download.outputs.complete != 'false' }}
+        # These Markdown blocks are generated claims, not hand-maintained
+        # counters. The writer reads the retained snapshot and the freshly
+        # served index, preserving all dated historical measurements.
+        run: pnpm gate:census:write
+
+      - name: Re-freeze page-derived artifacts after the census write
+        if: ${{ steps.registry-download.outputs.complete != 'false' }}
+        # The census writer is a generated-data boundary. Keep the final
+        # page-derived artifacts downstream of every writer that can touch the
+        # served tree, then verify the exact bytes that the PR will contain.
+        # Without this second freeze, a page change between the first write and
+        # `pnpm test` can invalidate human-panel surface digests at the end of
+        # a long ingest (the 2026-09-28 failure).
+        run: pnpm eval:phase-2.4:write && pnpm eval:phase-2.4:gates:write && pnpm audit:presentation:write && pnpm audit:presentation:lock:write && pnpm audit:preview:write
+
       - name: Guard the regenerated pages (no overclaim / PII; completeness)
+        if: ${{ steps.registry-download.outputs.complete != 'false' }}
         run: pnpm check:public-copy
 
+      - name: Verify generated artifacts are stable before preflight
+        if: ${{ steps.registry-download.outputs.complete != 'false' }}
+        # A writer must be idempotent over the final working tree. This catches
+        # any hidden page writer or clock-dependent output before the full test
+        # suite, instead of reporting a late, misleading test failure.
+        run: pnpm eval:phase-2.4 && pnpm eval:phase-2.4:gates && pnpm audit:presentation && pnpm audit:presentation:lock && pnpm audit:preview
+
+      - name: Preflight Phase 2.4 committed-tree tests in isolation
+        if: ${{ steps.registry-download.outputs.complete != 'false' }}
+        # This suite observes the shared committed install tree. Run it after
+        # the final freeze and outside Vitest's cross-file worker pool so another
+        # test cannot change the pages between its digest reads.
+        run: pnpm vitest run packages/trust-index/test/phase24-eval.test.ts --no-file-parallelism
+
+      - name: Report Phase 2.4 human-panel status
+        if: ${{ steps.registry-download.outputs.complete != 'false' }}
+        # Human recognition is a release boundary, not an automated ingest
+        # input. A fresh registry page can legitimately stale an old response;
+        # keep the derived artifact pending and let the PR expose the exact
+        # session that must be re-run. The standalone `--gate` remains the
+        # explicit release check after a real participant session.
+        shell: bash
+        run: |
+          status="$(node -e 'const r=require("./artifacts/phase-2.4/human-five-second-test.json"); process.stdout.write(String(r.status))')"
+          stale="$(node -e 'const r=require("./artifacts/phase-2.4/human-five-second-test.json"); process.stdout.write(String(r.humanPanel?.staleResponses ?? 0))')"
+          echo "Phase 2.4 human-panel status: $status (stale responses: $stale)"
+          if [ "$status" != "PASSED" ]; then
+            echo "::warning::Human panel remains $status; the ingest PR is reviewable, but release Gate 2.4-B is not closed. Run a real panel session before release."
+          fi
+
+      - name: Preflight deterministic PR checks
+        if: ${{ steps.registry-download.outputs.complete != 'false' }}
+        # Do this before create-pull-request. A refresh that leaves deterministic
+        # tests red must stop here instead of opening a known-red PR.
+        # phase24-eval.test.ts already ran in the isolated step above; excluding
+        # it here prevents Vitest's parallel workers from racing its shared-tree
+        # digest observation.
+        run: pnpm exec vitest run --poolOptions.threads.minThreads 1 --poolOptions.threads.maxThreads 2 --exclude packages/trust-index/test/phase24-eval.test.ts
+
+      # ── What this bot is allowed to have touched ────────────────────────────────────────────
+      # Until ADR 0091 this job wrote only DATA: snapshots, baked pages, derived artifacts. The
+      # ratchet advance made it write SOURCE for the first time — `scripts/gate-s0.ts`, which is a
+      # GATE. `create-pull-request` commits whatever is dirty, with no `add-paths`, so the commit's
+      # scope is decided by "what happened to be dirty" rather than by anything declared. That was
+      # tolerable while every writer produced generated output; it is not tolerable now that one
+      # writer edits a gate.
+      #
+      # `add-paths` is not the answer: a legitimate run dirties hundreds of generated files across
+      # four trees, so enumerating them would be a second copy of the generator's output contract,
+      # wrong the first time a page is added. Instead this asserts the ONE boundary that matters —
+      # inside scripts/, only gate-s0.ts may change, and only its floor, and only upward.
+      - name: Assert the ingest touched no source but the ratchet floor
+        if: ${{ steps.registry-download.outputs.complete != 'false' }}
+        run: |
+          set -uo pipefail
+          fail=0
+
+          # `git status --porcelain`, NOT `git diff --name-only`: diff compares the working tree to
+          # the INDEX, so a file already `git add`ed is invisible to it, and an untracked file is
+          # invisible twice over. create-pull-request commits staged, unstaged AND untracked, so a
+          # guard reading `git diff` would be watching a smaller set than the one that ships —
+          # measured 2026-08-28, when a staged scripts/sneaky.ts passed this step exit-0.
+          stray=$(git status --porcelain -- scripts/ | awk '{print $NF}' | grep -v '^scripts/gate-s0\.ts$' || true)
+          if [ -n "$stray" ]; then
+            echo "::error::the ingest modified source files it has no business touching:"
+            printf '  %s\n' $stray
+            fail=1
+          fi
+
+          # Same reason, and `git diff HEAD` throughout below so a STAGED edit is still read.
+          if [ -z "$(git status --porcelain -- scripts/gate-s0.ts)" ]; then
+            echo "✓ scope: the ratchet held this run — gate-s0.ts untouched"
+          else
+            # Only the floor's digits may move. Any other hunk in a gate is a red, whatever it says.
+            other=$(git diff HEAD -U0 -- scripts/gate-s0.ts \
+              | grep -E '^[+-][^+-]' \
+              | grep -vE '^[+-]const S0_REGRESSION_FLOOR = [0-9]+$' || true)
+            if [ -n "$other" ]; then
+              echo "::error::gate-s0.ts changed OUTSIDE the ratchet floor declaration — a bot may not edit gate logic:"
+              printf '  %s\n' "$other"
+              fail=1
+            fi
+            before=$(git diff HEAD -U0 -- scripts/gate-s0.ts | sed -nE 's/^-const S0_REGRESSION_FLOOR = ([0-9]+)$/\1/p' | head -1)
+            after=$(git diff HEAD -U0 -- scripts/gate-s0.ts | sed -nE 's/^\+const S0_REGRESSION_FLOOR = ([0-9]+)$/\1/p' | head -1)
+            if [ -z "$before" ] || [ -z "$after" ]; then
+              echo "::error::gate-s0.ts is dirty but the floor's before/after could not be read (got '${before:-<none>}' -> '${after:-<none>}') — scope is unobservable, so it is not assumed safe."
+              fail=1
+            elif [ "$after" -le "$before" ]; then
+              # advanceRatchetFloor is Math.max, so this is unreachable by that code path. It is
+              # asserted anyway: the point is that NOTHING reaches the branch, not that one caller
+              # promises not to. A ratchet that can fall is not a ratchet.
+              echo "::error::the ratchet floor did not RISE ($before -> $after). A ratchet may only ever advance (ADR 0083 D1, ADR 0091 D3)."
+              fail=1
+            else
+              echo "✓ scope: gate-s0.ts changed in exactly one place — ratchet floor $before -> $after (rising)"
+            fi
+          fi
+
+          [ "$fail" = 0 ] || exit 1
+
       - name: Open a PR with the refreshed snapshot + pages
+        if: ${{ steps.registry-download.outputs.complete != 'false' }}
         # peter-evans/create-pull-request: widely used, actively maintained. It
         # commits the working-tree changes to a branch and opens/updates one PR.
         # No-ops cleanly when the bake produced no diff (registry unchanged).
         uses: peter-evans/create-pull-request@v7
         with:
+          # Fine-grained PAT (this repo only, contents+pull-requests write) so the PR's checks
+          # RUN instead of parking in `action_required`: a PR opened with GITHUB_TOKEN cannot
+          # trigger workflows. Not the GitHub App credential — that is `metadata: read` and stays
+          # GITHUB_TOKEN-created PRs suppress downstream workflows and leave checks in
+          # action_required. Require the repository-scoped PAT so scheduled refresh PRs run
+          # their checks automatically instead of asking the maintainer to click each one.
+          token: ${{ secrets.TRUST_BOT_PAT }}
           branch: trust-ingest/registry-refresh
           title: "chore(trust): refresh Official MCP Registry snapshot + Trust Pages"
           commit-message: "chore(trust): scheduled registry ingestion (snapshot + bake)"
@@ -241,6 +516,20 @@ jobs:
               `computeVerdict` stays the only verdict engine (ADR 0061 §4).
             - Re-baked all cohorts into `apps/web/public/trust/`, refining remote
               UNKNOWN → REVIEW where identity resolved cleanly (never SAFE).
+            - **Advanced Gate S0's regression ratchet** (`scripts/gate-s0.ts`,
+              `S0_REGRESSION_FLOOR`) to the cohort this run committed (ADR 0091).
+              This edits a GATE, so it is called out separately: the advance is
+              `max(floor, cohort)` and is structurally incapable of lowering the
+              floor, so a shrunken cohort leaves it at its high-water mark and CI
+              reds. A falling floor is not something this workflow can produce.
+
+              You do not have to take that on trust, or check it by eye: the
+              **"Assert the ingest touched no source but the ratchet floor"** step
+              above ran before this PR was opened. It fails the run if anything under
+              `scripts/` changed other than `gate-s0.ts`, if `gate-s0.ts` changed
+              anywhere other than the floor declaration, or if the floor did not
+              rise. It reads `git status`, so a staged or untracked file cannot slip
+              past it either. This is the only source file the ingest may write.
 
             CI re-bakes from the committed snapshots and diffs (reproducibility gate),
             and the public-copy guard enforces the ADR 0038 language/PII/completeness

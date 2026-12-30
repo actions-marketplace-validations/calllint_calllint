@@ -6,7 +6,8 @@
   "measurements": {
     "diff": {
       "base": "main",
-      "mergeBase": "8acf297460d560b0e07e5667d82e40ae5b57e1ce",
+      "resolvedBase": "main",
+      "mergeBase": "c4c388baf23a97dc1f74696e166d6212ba0057ee",
       "packagesMeasured": [
         "packages/risk-engine",
         "packages/static-analyzer",
@@ -16,6 +17,7 @@
         "packages/core"
       ],
       "committedChanges": [],
+      "committedChangesRaw": [],
       "worktreeChanges": [],
       "measured": true
     },

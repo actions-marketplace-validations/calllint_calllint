@@ -2,7 +2,7 @@
   "$schema": "https://calllint.com/schemas/agent-surfaces.v1.json",
   "version": "1.0.0",
   "describes": {
-    "release": "1.8.0"
+    "release": "1.9.2"
   },
   "description": "Machine-readable agent harness authority surfaces and CallLint support",
   "canonicalIndex": "https://calllint.com/agent-discovery-index.json",
@@ -40,7 +40,7 @@
         },
         {
           "kind": "claude-plugin",
-          "state": "AUDIT_REQUIRED",
+          "state": "AVAILABLE",
           "officialSource": "https://code.claude.com/docs/en/plugin-marketplaces"
         }
       ],
@@ -100,11 +100,11 @@
         },
         {
           "kind": "cursor-plugin",
-          "state": "AUDIT_REQUIRED",
+          "state": "PENDING_UPSTREAM",
           "officialSource": "https://cursor.com/marketplace"
         }
       ],
-      "coverageBoundary": "CallLint scans MCP server entries only. Cursor rules and editor settings are not covered."
+      "coverageBoundary": "CallLint scans MCP server entries only. Cursor rules and editor settings are not covered. Cloud Agents, background agents, cloud subscriptions and event or timer wakeups (GitHub, Slack, Linear, cron) are not statically observable at all: what starts such an agent is decided in Cursor's cloud, not in a file on disk, so CallLint reports that authority as UNSUPPORTED rather than reading it as SAFE. The same holds for where a Cloud Agent runs and for what it changes when it is done. A Cloud Agent can start with no repository at all and run in a Cursor-managed cloud environment, so there is no config file to read the run out of; and its results can create or change a Cursor Origin repository, expose the live environment to a browser through port forwarding, or publish through a connected Vercel account. None of that leaves deterministic static evidence on this machine, so all of it is UNSUPPORTED too. Reading Cursor's MCP config tells you what one layer of Cursor's authority declares, never that the layers CallLint cannot see are safe."
     },
     {
       "id": "vscode",
@@ -159,7 +159,8 @@
         },
         {
           "kind": "windsurf-mcp-marketplace",
-          "state": "AUDIT_REQUIRED"
+          "state": "BLOCKED",
+          "officialSource": "https://docs.devin.ai/desktop/cascade/mcp"
         }
       ],
       "coverageBoundary": "CallLint scans MCP server entries only. Windsurf rules and workflow settings are not covered."
@@ -222,7 +223,7 @@
         },
         {
           "kind": "qwen-extension-conversion",
-          "state": "AUDIT_REQUIRED",
+          "state": "BLOCKED",
           "officialSource": "https://qwenlm.github.io/qwen-code-docs/en/users/extension/introduction/"
         }
       ],
@@ -254,7 +255,8 @@
         },
         {
           "kind": "openclaw-clawhub",
-          "state": "AUDIT_REQUIRED"
+          "state": "BLOCKED",
+          "officialSource": "https://docs.openclaw.ai/clawhub"
         }
       ],
       "coverageBoundary": "CallLint scans MCP configuration only. Skills and exec permissions are not covered."
@@ -264,7 +266,7 @@
       "displayName": "OpenAI Codex",
       "vendor": "OpenAI",
       "priority": "P2",
-      "supportClass": "DISCOVERY_ONLY",
+      "supportClass": "NATIVE",
       "authoritySurfaces": [
         "mcp",
         "tools",
@@ -274,9 +276,11 @@
       ],
       "configPaths": [
         "~/.codex/config.toml",
-        "$CODEX_HOME/config.toml"
+        "<project>/.codex/config.toml"
       ],
-      "scanCommands": [],
+      "scanCommands": [
+        "calllint scan --agent codex"
+      ],
       "canonicalUrl": "https://calllint.com/harnesses/codex",
       "distributionPrimitives": [
         {
@@ -289,7 +293,7 @@
           "state": "BLOCKED"
         }
       ],
-      "coverageBoundary": "CallLint does not yet auto-discover Codex configuration. The config path is documented but no extractor reads TOML, so Codex servers must be passed explicitly."
+      "coverageBoundary": "CallLint reads the mcp_servers table from Codex TOML config. Other Codex settings in the same file are not interpreted."
     },
     {
       "id": "copilot-cli",
@@ -303,22 +307,24 @@
         "mcp"
       ],
       "configPaths": [
-        "Config mechanism requires verification"
+        "~/.copilot/mcp-config.json",
+        ".mcp.json",
+        ".github/mcp.json"
       ],
       "scanCommands": [],
       "canonicalUrl": "https://calllint.com/harnesses/copilot-cli",
       "distributionPrimitives": [
         {
           "kind": "mcp-registry-discovery",
-          "state": "AUDIT_REQUIRED",
-          "upstream": "officialMcpRegistry"
+          "state": "BLOCKED"
         },
         {
           "kind": "github-copilot-plugin",
-          "state": "AUDIT_REQUIRED"
+          "state": "PENDING_UPSTREAM",
+          "officialSource": "https://docs.github.com/copilot/how-tos/copilot-cli/customize-copilot/plugins-marketplace"
         }
       ],
-      "coverageBoundary": "CallLint does not yet auto-discover Copilot CLI configuration."
+      "coverageBoundary": "CallLint does not yet auto-discover Copilot CLI configuration. Copilot's review approval authority is a separate matter, and it is not covered either. Whether a Copilot review can satisfy a repository's required-approval rule is decided by enterprise, organization and repository administrator policy together with branch protection settings, and none of that is statically observable from this machine, so CallLint reports that authority as UNSUPPORTED rather than reading it as SAFE. The permission mode a session starts in, and the authority a session restores when it resumes after an unclean exit, are not statically observable either; and a declared permission posture is a declaration, never proof of what a runtime enforced. Review feedback and approval authority are two different things: a review comment carries information, while an approval can change whether code is allowed to merge. The GitHub Actions workflow CallLint can install for you is a pull-request check and never an approval — it cannot satisfy a required-approval rule, and it does not inspect one. Reading a Copilot MCP config tells you what one layer of Copilot's authority declares, and never that an unreadable layer is SAFE."
     },
     {
       "id": "cline",
@@ -359,15 +365,18 @@
       "displayName": "Gemini CLI",
       "vendor": "Google",
       "priority": "P2",
-      "supportClass": "DEFERRED",
+      "supportClass": "NATIVE",
       "authoritySurfaces": [
         "mcp",
         "tools"
       ],
       "configPaths": [
-        "~/.gemini/config.json or similar"
+        "~/.gemini/settings.json",
+        "<project>/.gemini/settings.json"
       ],
-      "scanCommands": [],
+      "scanCommands": [
+        "calllint scan --agent gemini-cli"
+      ],
       "canonicalUrl": "https://calllint.com/harnesses/gemini-cli",
       "distributionPrimitives": [
         {
@@ -381,7 +390,7 @@
           "officialSource": "https://geminicli.com/docs/extensions/"
         }
       ],
-      "coverageBoundary": "CallLint does not yet support Gemini CLI native discovery."
+      "coverageBoundary": "CallLint scans the mcpServers map in Gemini CLI settings. OAuth token and server-enablement files are read for neither discovery nor verdicts."
     },
     {
       "id": "codebuddy",
@@ -416,16 +425,18 @@
       "displayName": "OpenCode",
       "vendor": "Open Source",
       "priority": "P3",
-      "supportClass": "CONFIG_SCAN",
+      "supportClass": "NATIVE",
       "authoritySurfaces": [
         "mcp",
         "tools"
       ],
       "configPaths": [
-        "Documented config paths require verification"
+        "~/.config/opencode/opencode.json",
+        "<project>/opencode.json",
+        "<project>/opencode.jsonc"
       ],
       "scanCommands": [
-        "calllint scan --config <path>"
+        "calllint scan --agent opencode"
       ],
       "canonicalUrl": "https://calllint.com/harnesses/opencode",
       "distributionPrimitives": [
@@ -435,24 +446,26 @@
           "upstream": "officialMcpRegistry"
         }
       ],
-      "coverageBoundary": "Config path auto-discovery not yet supported. Schema generation ambiguity must be handled deterministically."
+      "coverageBoundary": "CallLint scans local and remote servers under the root mcp key. {env:VAR} placeholders are recorded unresolved, never expanded against the host environment."
     },
     {
       "id": "kiro",
       "displayName": "Kiro",
       "vendor": "AWS",
       "priority": "P2",
-      "supportClass": "DEFERRED",
+      "supportClass": "NATIVE",
       "authoritySurfaces": [
         "mcp",
         "filesystem",
         "shell"
       ],
       "configPaths": [
-        ".kiro/settings/mcp.json",
+        "<project>/.kiro/settings/mcp.json",
         "~/.kiro/settings/mcp.json"
       ],
-      "scanCommands": [],
+      "scanCommands": [
+        "calllint scan --agent kiro"
+      ],
       "canonicalUrl": "https://calllint.com/harnesses/kiro",
       "distributionPrimitives": [
         {
@@ -465,7 +478,7 @@
           "state": "AUDIT_REQUIRED"
         }
       ],
-      "coverageBoundary": "CallLint does not yet support Kiro native discovery."
+      "coverageBoundary": "CallLint scans MCP server entries in Kiro settings. Kiro steering files and hooks are not covered."
     },
     {
       "id": "continue",

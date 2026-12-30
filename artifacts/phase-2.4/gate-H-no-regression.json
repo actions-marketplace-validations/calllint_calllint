@@ -6,9 +6,15 @@
   "engine": "1.7.3",
   "releaseBoundary": {
     "gatesEvaluated": 8,
-    "closed": true,
-    "openGates": [],
-    "consequence": "Gates 2.4-A…H all PASSED — the new14 release boundary is closed; Batch 10 cohort expansion is unblocked by this boundary (still gated on new15 Workstream R landing)."
+    "closed": false,
+    "openGates": [
+      {
+        "gate": "2.4-B",
+        "status": "PENDING_HUMAN_PANEL",
+        "blockedBy": "human panel (≥10 responses; ADR 0053 §4) — no run of this repo can close it"
+      }
+    ],
+    "consequence": "Batch 10 cohort expansion stays BLOCKED: 2.4-B not PASSED. Workstream R (Phase 2.3) is gated on this same boundary; Workstream P (Phase 2.4 presentation half) is NOT — it depends only on the shipped renderers (new15-integration §5)."
   },
   "gates": [
     {
@@ -20,7 +26,7 @@
     {
       "gate": "2.4-B",
       "artifact": "artifacts/phase-2.4/human-five-second-test.json",
-      "status": "PASSED",
+      "status": "PENDING_HUMAN_PANEL",
       "machineDecidable": false
     },
     {
@@ -67,7 +73,7 @@
   "regressionChecks": [
     {
       "id": "ci:local",
-      "script": "pnpm typecheck && pnpm test && pnpm build && pnpm corpus:test && pnpm bench:test && pnpm check:public-copy && pnpm check:web-structure && pnpm check:published-schema && pnpm check:distribution-drift && pnpm check:harness-distribution && pnpm check:agent-surface && pnpm check:security-semantics && pnpm audit:evidence && pnpm audit:coverage && pnpm audit:calibration && pnpm eval:phase-2.4 && pnpm eval:phase-2.4:dogfood && pnpm eval:phase-2.4:gates && pnpm eval:phase-2.4:panel:validate && pnpm audit:presentation && pnpm audit:presentation:gate && pnpm audit:presentation:lock && pnpm audit:presentation:lock:gate && pnpm audit:preview && pnpm audit:preview:gate && pnpm ledger:presentation:validate && pnpm gate:s0:regression",
+      "script": "pnpm typecheck && pnpm test && pnpm build && pnpm corpus:test && pnpm bench:test && pnpm check:public-copy && pnpm check:web-structure && pnpm check:published-schema && pnpm check:distribution-drift && pnpm check:harness-distribution && pnpm check:agent-surface && pnpm check:security-semantics && pnpm audit:evidence && pnpm audit:coverage && pnpm audit:calibration && pnpm eval:phase-2.4 && pnpm eval:phase-2.4:dogfood && pnpm eval:phase-2.4:gates && pnpm eval:phase-2.4:panel:validate && pnpm audit:presentation && pnpm audit:presentation:gate && pnpm audit:presentation:lock && pnpm audit:presentation:lock:gate && pnpm audit:preview && pnpm audit:preview:gate && pnpm ledger:presentation:validate && pnpm gate:s0:regression && pnpm gate:s1:regression",
       "inLocalChain": true,
       "workflowBinding": null,
       "bindingFault": "no step in ci.yml#test runs `pnpm ci:local`",
@@ -307,7 +313,7 @@
     {
       "id": "human-gates-declared",
       "pass": true,
-      "observed": "2.4-B=PASSED (human panel required, not machine-closable)"
+      "observed": "2.4-B=PENDING_HUMAN_PANEL (human panel required, not machine-closable)"
     },
     {
       "id": "mcp-tool-count-agrees",

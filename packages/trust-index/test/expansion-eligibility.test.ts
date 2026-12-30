@@ -9,6 +9,7 @@ import {
   resolveMaxEntries,
   resolveMirrorMaxEntries,
   resolveMirrorMaxPages,
+  resolveSyncMode,
 } from "../src/refreshSnapshot.js"
 import { DEFAULT_MAX_ENTRIES } from "../src/fetchRegistry.js"
 import { DEFAULT_MIRROR_MAX_ENTRIES, DEFAULT_MAX_PAGES, PAGE_SIZE } from "@calllint/adoption-index"
@@ -16,6 +17,7 @@ import { hashJson } from "@calllint/fingerprint"
 import { adoptionBasisPolicy, defaultPolicy } from "@calllint/policy"
 import { engineVersion } from "../src/bake.js"
 import { mergeResults, type EvidenceSubject, type ResolverResult } from "@calllint/evidence"
+import { DEFAULT_REGISTRY_DOWNLOAD_BUDGET_MINUTES } from "../src/registryDownload.js"
 
 /**
  * Phase C — Trust Index scale-out, CODE-READY (I1).
@@ -63,6 +65,93 @@ function ineligibleBundle() {
 }
 
 const CONFIG = JSON.stringify({ mcpServers: { acme: { command: "npx", args: ["-y", "acme-mcp@2.0.0"] } } })
+
+describe("trust ingest synchronization mode", () => {
+  it("defaults to incremental and accepts an explicit full reconciliation", () => {
+    expect(resolveSyncMode({})).toBe("incremental")
+    expect(resolveSyncMode({ TRUST_INGEST_SYNC_MODE: "incremental" })).toBe("incremental")
+    expect(resolveSyncMode({ TRUST_INGEST_SYNC_MODE: "FULL" })).toBe("full")
+  })
+
+  it("fails closed to incremental for an unknown mode", () => {
+    expect(resolveSyncMode({ TRUST_INGEST_SYNC_MODE: "weekly" })).toBe("incremental")
+  })
+
+  it("persists a completed checkpoint after ingest, before downstream preflight", () => {
+    const workflow = readFileSync(
+      resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", ".github", "workflows", "trust-ingest.yml"),
+      "utf8",
+    ).replace(/\r\n/g, "\n")
+    const restoreAt = workflow.indexOf("uses: actions/cache/restore@v4")
+    const ingestAt = workflow.indexOf("run: pnpm ingest:trust-index")
+    const saveStepAt = workflow.indexOf("- name: Save completed trust ingest state")
+    const saveAt = workflow.indexOf("uses: actions/cache/save@v4", saveStepAt)
+    const evidenceAt = workflow.indexOf("run: pnpm resolve-evidence:trust-index")
+    const pullRequestAt = workflow.indexOf("uses: peter-evans/create-pull-request@v7")
+    const saveBlock = workflow.slice(saveStepAt, evidenceAt)
+
+    expect(restoreAt).toBeGreaterThan(-1)
+    expect(restoreAt).toBeLessThan(ingestAt)
+    expect(ingestAt).toBeLessThan(saveAt)
+    expect(saveStepAt).toBeGreaterThan(ingestAt)
+    expect(saveAt).toBeLessThan(evidenceAt)
+    expect(ingestAt).toBeLessThan(pullRequestAt)
+    expect(evidenceAt).toBeLessThan(pullRequestAt)
+    expect(saveBlock).toContain("if: ${{ success() && steps.registry-download.outputs.complete != 'false' }}")
+    expect(workflow).toContain("A failed or cancelled ingest never reaches this step")
+    expect(workflow).toContain("${{ steps.source-mode.outputs.mode }}")
+    expect(workflow).toContain("trust-ingest-state-v2-${{ runner.os }}-${{ github.ref_name }}-")
+    const modeAt = workflow.indexOf("id: source-mode")
+    const warmGuardAt = workflow.indexOf("Require a completed checkpoint for incremental sync")
+    const buildAt = workflow.indexOf("run: pnpm build")
+    expect(modeAt).toBeGreaterThan(-1)
+    expect(modeAt).toBeLessThan(warmGuardAt)
+    expect(warmGuardAt).toBeLessThan(buildAt)
+    expect(workflow).toContain("sync_mode=full to bootstrap it")
+    expect(workflow).toContain("state_db=\"packages/trust-index/.var/calllint-adoption-index/db/adoption-index.sqlite\"")
+  })
+
+  it("keeps weekly incremental runs and a monthly full reconciliation", () => {
+    const workflow = readFileSync(
+      resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", ".github", "workflows", "trust-ingest.yml"),
+      "utf8",
+    ).replace(/\r\n/g, "\n")
+
+    expect(workflow).toContain('- cron: "17 6 * * 1"')
+    expect(workflow).toContain('- cron: "17 6 1 * *"')
+    expect(workflow).toContain('mode=full')
+    expect(workflow).toContain('mode=incremental')
+  })
+
+  it("resumes full registry downloads and projects only a verified complete cache", () => {
+    const workflow = readFileSync(
+      resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", ".github", "workflows", "trust-ingest.yml"),
+      "utf8",
+    ).replace(/\r\n/g, "\n")
+    const source = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "..", "src", "refreshSnapshot.ts"), "utf8")
+    const restoreAt = workflow.indexOf("id: registry-download-state")
+    const downloaderAt = workflow.indexOf("pnpm --filter @calllint/trust-index download-registry")
+    const saveAt = workflow.indexOf("- name: Save resumable registry cache")
+    const buildAt = workflow.indexOf("run: pnpm build")
+    const ingestAt = workflow.indexOf("run: pnpm ingest:trust-index")
+
+    expect(workflow).toContain("timeout-minutes: 120")
+    expect(workflow).toContain(`TRUST_REGISTRY_DOWNLOAD_BUDGET_MINUTES: ${DEFAULT_REGISTRY_DOWNLOAD_BUDGET_MINUTES}`)
+    expect(restoreAt).toBeGreaterThan(-1)
+    expect(restoreAt).toBeLessThan(downloaderAt)
+    expect(downloaderAt).toBeLessThan(saveAt)
+    expect(saveAt).toBeLessThan(buildAt)
+    expect(buildAt).toBeLessThan(ingestAt)
+    expect(workflow).toContain("steps.registry-download.outputs.complete != 'false'")
+    expect(workflow).toContain("steps.registry-download.outputs.complete != 'true'")
+    expect(workflow).toContain("steps.registry-download-manifest.outputs.present == 'true'")
+    expect(workflow).toContain("manifest.json")
+    expect(workflow).toContain("TRUST_REGISTRY_REPLAY_DIR: ${{ steps.registry-download.outputs.complete == 'true'")
+    expect(source).toContain("replayRegistry(registryReplayDir)")
+    expect(source).toContain("fetchImpl: registryReplay?.fetchImpl ?? fetch")
+    expect(workflow).toContain("trust-registry-download-v1-${{ runner.os }}-${{ github.ref_name }}-")
+  })
+})
 
 function candidate(bundle: ReturnType<typeof eligibleBundle>, verdictBound: boolean): ExpansionCandidate {
   return {
@@ -333,7 +422,7 @@ describe("resolveMirrorMaxPages — the page ceiling, fail-safe, with NO inequal
     // A record cap BELOW pages x page-size can never let the page ceiling fire; ABOVE it, the
     // record cap can never fire itself. Set equal, whichever exit reports first is the one that
     // actually bound — so the operator's remedy names the knob that will change the outcome.
-    expect(DEFAULT_MIRROR_MAX_ENTRIES).toBe(DEFAULT_MAX_PAGES * PAGE_SIZE)
+    expect(DEFAULT_MIRROR_MAX_ENTRIES).toBeGreaterThan(DEFAULT_MAX_PAGES * PAGE_SIZE)
   })
 
   it("the default read ceiling clears the EXHAUSTED source size with headroom", () => {
@@ -357,7 +446,9 @@ describe("resolveMirrorMaxPages — the page ceiling, fail-safe, with NO inequal
     expect(PAGE_SIZE).toBe(100)
   })
 
-  it("the ceiling stays REACHABLE inside the ingest job's pinned wall-clock budget", () => {
+  it("pins a bounded download window below the ingest job timeout", () => {
+    // Full network pagination runs in resumable windows. This timeout bounds local replay,
+    // ingestion, and gates as well as the bounded download step.
     // The upper bound, and the one that had no control at all. Everything above this test bounds
     // the ceiling from BELOW — clear the source or every run truncates. Nothing bounded it from
     // above, and above is where the failure is silent: a ceiling the job cannot reach before the
@@ -370,11 +461,9 @@ describe("resolveMirrorMaxPages — the page ceiling, fail-safe, with NO inequal
     // 360-min job maximum, and no assertion in the repo would have noticed.
     //
     // Throughput is measured, not assumed: 7090s / 653 pages ≈ 10.9 s/page against this source.
-    const MEASURED_SECONDS_PER_PAGE = 7090 / 653
     const budgetMinutes = ingestJobTimeoutMinutes()
-    const worstCaseMinutes = (DEFAULT_MAX_PAGES * MEASURED_SECONDS_PER_PAGE) / 60
-
-    expect(worstCaseMinutes).toBeLessThan(budgetMinutes)
+    expect(budgetMinutes).toBe(120)
+    expect(budgetMinutes).toBeGreaterThan(DEFAULT_REGISTRY_DOWNLOAD_BUDGET_MINUTES)
     // And the pin itself must stay inside the platform's ceiling, or it is decorative: GitHub
     // kills the job at 360 whatever the file says.
     expect(budgetMinutes).toBeLessThanOrEqual(360)

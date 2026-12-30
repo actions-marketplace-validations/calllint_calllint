@@ -19,7 +19,7 @@
  *   incremental updated_since     → `incrementalSync`, watermark from the checkpoint
  *   safety overlap window         → `OVERLAP_WINDOW_MS`, subtracted from the watermark
  *   digest deduplication          → the store's UNIQUE(source, nativeId, payloadDigest)
- *   weekly full reconciliation    → the caller's schedule; `fullSync` is always available
+ *   periodic full reconciliation  → the caller's schedule; `fullSync` is always available
  *   checkpoint after durable commit → `syncSource`, one transaction
  */
 import { hashJson } from "@calllint/fingerprint"
@@ -40,15 +40,17 @@ const OFFICIAL_META = "io.modelcontextprotocol.registry/official"
 /**
  * Default page-count ceiling. A cursor that never terminates must not spin forever.
  *
- * BOUNDED FROM BOTH SIDES, and the upper bound is the part that is easy to miss. Below, the
- * ceiling must clear the source or every run truncates. Above, it must stay REACHABLE INSIDE
- * THE JOB'S WALL-CLOCK BUDGET — because a ceiling the run cannot reach in time is not the
- * limit that binds. The job timeout is, and a timeout is a SILENT truncation: the runner kills
- * the process, no `MirrorIncompleteError` is ever constructed, and the guard this file exists
- * to feed is simply bypassed. A number chosen only for headroom can therefore disable the
- * fail-closed path by being too large.
+ * BOUNDED FROM BOTH SIDES. The workflow downloads pages in bounded, durable windows and replays a
+ * complete checksum-verified cache locally. The page ceiling must clear the source or every run
+ * truncates. Completed pages are replayed locally after
+ * checksum verification, so this ceiling protects pagination completeness rather than network
+ * duration. The runner timeout separately bounds local replay, ingestion, and gates; the network
+ * downloader itself uses bounded durable windows and resumes from its manifest. A complete
+ * cache is required before projection, so a partial download cannot bypass the fail-closed path.
  *
- * All three inputs are MEASURED, none assumed:
+ * The page ceiling remains a fail-closed pagination guard. Historical throughput below documents
+ * source sizing only; it is no longer used as a single-run network budget. All three inputs are
+ * MEASURED, none assumed:
  *   - page size 100 — the source's hard maximum (`limit=101`/`200`/`500`/`999` all HTTP 422)
  *   - source size — walked TO EXHAUSTION 2026-08-04: `pages=653 total=65235 elapsed=7090s`
  *   - throughput — 7090s / 653 pages ≈ 10.9 s/page against this source
@@ -58,7 +60,8 @@ const OFFICIAL_META = "io.modelcontextprotocol.registry/official"
  * (`trust-ingest.yml`). Both inequalities hold with room: 65_235 < 100_000, and 181 min < 300 min.
  * 2000 pages would satisfy the first and BREAK the second — ≈362 min, past the budget and past
  * GitHub's own 360-min job maximum — which is precisely the failure mode where a bigger number
- * looks safer and is not.
+ * looks safer and is not. Those figures describe the historical single-run implementation only;
+ * the production workflow now uses the durable 25-minute download windows documented above.
  *
  * TWO PRIOR FIGURES HERE WERE WRONG, BOTH THE SAME WAY. This docblock said "well over 21_000
  * (a walk stopped at 210 pages was still not exhausted)" and before that reasoned from the
@@ -70,7 +73,7 @@ const OFFICIAL_META = "io.modelcontextprotocol.registry/official"
  * It is still a CEILING and still fails closed — `assertMirrorComplete` refuses to project past
  * it rather than shipping a short snapshot.
  */
-export const DEFAULT_MAX_PAGES = 1000
+export const DEFAULT_MAX_PAGES = 1500
 
 /**
  * Records requested per page.
@@ -90,6 +93,14 @@ export const DEFAULT_MAX_PAGES = 1000
 export const PAGE_SIZE = 100
 
 /**
+ * A registry page is one bounded unit of work. The source's measured throughput is about
+ * 10.9s/page; 60s leaves room for a slow but valid long-tail response while ensuring a stalled
+ * upstream request cannot consume the ingest job's multi-hour wall-clock budget. Transient
+ * failures still use the bounded retry loop below.
+ */
+export const DEFAULT_REGISTRY_REQUEST_TIMEOUT_MS = 60_000
+
+/**
  * The §9.4 safety overlap window: 24 hours subtracted from the stored watermark before
  * it is sent as `updated_since`.
  *
@@ -99,7 +110,7 @@ export const PAGE_SIZE = 100
  * "into the past" relative to a watermark already advanced past it. Re-reading a day of
  * overlap costs nothing — the store deduplicates by payload digest, so an already-seen
  * record refreshes `last_seen_at` and inserts no row — while a missed record is invisible
- * until a weekly full reconciliation catches it.
+ * until a periodic full reconciliation catches it.
  */
 export const OVERLAP_WINDOW_MS = 24 * 60 * 60 * 1000
 
@@ -281,8 +292,24 @@ async function* paginate(
     if (updatedSince !== null) params.updated_since = updatedSince
     const url = withParams(endpoint, params)
 
-    const res = await ctx.fetchImpl(url)
-    if (!res.ok) throw new Error(`registry fetch failed: HTTP ${res.status}`)
+    let res: Response | null = null
+    let lastError: Error | null = null
+    // Registry 5xx/429 responses are transient transport failures. Retry the same cursor
+    // with bounded exponential backoff; never advance or emit a partial page.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        res = await ctx.fetchImpl(url, {
+          signal: AbortSignal.timeout(ctx.requestTimeoutMs ?? DEFAULT_REGISTRY_REQUEST_TIMEOUT_MS),
+        })
+        if (res.ok) break
+        if (res.status < 500 && res.status !== 429) break
+        lastError = new Error(`registry fetch failed: HTTP ${res.status}`)
+      } catch (error) {
+        lastError = error instanceof Error ? error : new Error(String(error))
+      }
+      if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt))
+    }
+    if (res === null || !res.ok) throw lastError ?? new Error("registry fetch failed")
     const page = (await res.json()) as RawPage
     pages += 1
 

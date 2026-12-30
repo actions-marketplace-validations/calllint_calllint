@@ -1,18 +1,18 @@
 {
   "schema": "calllint.agent-adoption-contract.v1",
   "contract": {
-    "contractDigest": "sha256:dd1916e022aeca1a1d0f6ddbbab13e5ae5d507f10c39245a132adb8e29073bde",
-    "generatedAt": "2026-08-17T01:39:50.172Z",
+    "contractDigest": "sha256:45597679965601c70c7c4c31f5d2601dafec7e8098f378dfd677d0b160230552",
+    "generatedAt": "2026-11-02T01:27:20.000Z",
     "expiresAt": null,
     "generatorVersion": "0.1.0",
-    "snapshotDigest": "sha256:dd2a7d61fe610f3e1563a61d15b2b01a3a5d0f2fb8ed2d44a35d6ac1e427942a"
+    "snapshotDigest": "sha256:88a1d340b6b950849ecfad2693745c54117dea1bf388f28c8b7a89d2deab198d"
   },
   "subject": {
     "canonicalName": "mcp-registry/ai.alpic.mcp-alpic-mcp",
     "canonicalSlug": "mcp-registry/ai.alpic.mcp-alpic-mcp",
     "packageType": null,
     "packageName": null,
-    "version": "0.0.1",
+    "version": "0.0.2",
     "artifactDigest": "sha256:1f0a1c11e92c19c7c31a8b7750a27343f6620b56e8dbeee1dbac5b7c1497e9ef",
     "sourceLocator": "https://mcp.alpic.ai"
   },
@@ -23,7 +23,7 @@
       "UNKNOWN_REMOTE"
     ],
     "evidenceLevel": "E2",
-    "evidenceDigest": "sha256:38cec50881ca48787407d5f0e2cff956864214bc497e8eb7bb48ba44d593b63b",
+    "evidenceDigest": "sha256:4decdd32f2f7e01d08e2303f2bdf3926a09d22c7517f9000c1c44fa8b4b5410b",
     "completeness": "complete"
   },
   "authorityDelta": {
@@ -44,12 +44,12 @@
     ]
   },
   "trustedSources": {
-    "registrySnapshotDigest": "sha256:dd2a7d61fe610f3e1563a61d15b2b01a3a5d0f2fb8ed2d44a35d6ac1e427942a",
-    "evidenceDigest": "sha256:38cec50881ca48787407d5f0e2cff956864214bc497e8eb7bb48ba44d593b63b",
+    "registrySnapshotDigest": "sha256:88a1d340b6b950849ecfad2693745c54117dea1bf388f28c8b7a89d2deab198d",
+    "evidenceDigest": "sha256:4decdd32f2f7e01d08e2303f2bdf3926a09d22c7517f9000c1c44fa8b4b5410b",
     "engineVersion": "0.1.0"
   },
   "untrustedPublisherContent": {
-    "description": "Manage your projects, debug deployment, and check analytics for any MCP server you host with Alpic",
+    "description": "Manage your projects, debug deployments, and check analytics for any MCP server you host with Alpic.",
     "usedForSafetyDecision": false
   },
   "recommendedNextAction": {
@@ -57,9 +57,9 @@
     "tool": "calllint_prepare_safe_install",
     "arguments": {
       "canonicalName": "mcp-registry/ai.alpic.mcp-alpic-mcp",
-      "expectedVersion": "0.0.1",
+      "expectedVersion": "0.0.2",
       "expectedArtifactDigest": "sha256:1f0a1c11e92c19c7c31a8b7750a27343f6620b56e8dbeee1dbac5b7c1497e9ef",
-      "expectedContractDigest": "sha256:dd1916e022aeca1a1d0f6ddbbab13e5ae5d507f10c39245a132adb8e29073bde",
+      "expectedContractDigest": "sha256:45597679965601c70c7c4c31f5d2601dafec7e8098f378dfd677d0b160230552",
       "host": null
     }
   },

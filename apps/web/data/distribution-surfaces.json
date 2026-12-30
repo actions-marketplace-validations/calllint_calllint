@@ -6,8 +6,8 @@
     "name": "io.github.calllint/calllint",
     "package": "calllint-mcp",
     "state": "LIVE",
-    "version": "0.2.0",
-    "publishedAt": "2026-07-13",
+    "version": "0.2.1",
+    "publishedAt": "2026-10-23",
     "transport": "stdio",
     "repositoryUrl": "https://github.com/calllint/calllint",
     "registryUrl": "https://registry.modelcontextprotocol.io/?q=calllint",
@@ -42,7 +42,7 @@
       ],
       "officialSources": [
         "https://code.claude.com/",
-        "https://github.com/anthropics/anthropic-claude-code"
+        "https://github.com/anthropics/claude-code"
       ],
       "distributionPrimitives": [
         {
@@ -52,8 +52,19 @@
         },
         {
           "kind": "claude-plugin",
-          "state": "AUDIT_REQUIRED",
-          "officialSource": "https://code.claude.com/docs/en/plugin-marketplaces"
+          "state": "AVAILABLE",
+          "officialSource": "https://code.claude.com/docs/en/plugin-marketplaces",
+          "liveUrl": null,
+          "submission": {
+            "date": "2026-07-20"
+          },
+          "evidence": {
+            "class": "localReproducibleInstall",
+            "probe": "scripts/probe-claude-plugin-install.mjs",
+            "hostVersion": "claude 2.1.195",
+            "noShelf": true
+          },
+          "note": "Claude Code has no marketplace to submit to: distribution is users adding this repo as a marketplace, so the act is publishing the install line. Published in README (owner/repo form, per the docs) on 2026-07-20 in 5bed4b6, alongside the 1.7.1 docs — measured from git log, not from this file's own claim. No shelf page exists to record as liveUrl, so ADR 0002's accepted arm is structurally unreachable here; a README anchor would be self-endorsement, the 2026-08-23 cursor-plugin defect. Available to users since 2026-08-27 on ADR 0007's third arm: the install is observed end to end by the named probe on claude 2.1.195 (marketplace add → appears in list → install → plugin list reports enabled), each step judged on output because `claude plugin` exits 0 on failure."
         }
       ],
       "coverageBoundary": "CallLint scans MCP server entries only. Skills, hooks and permission settings in the same file are not covered.",
@@ -133,11 +144,16 @@
         },
         {
           "kind": "cursor-plugin",
-          "state": "AUDIT_REQUIRED",
-          "officialSource": "https://cursor.com/marketplace"
+          "state": "PENDING_UPSTREAM",
+          "liveUrl": null,
+          "officialSource": "https://cursor.com/marketplace",
+          "submission": {
+            "date": "2026-08-25"
+          },
+          "note": "Submitted at cursor.com/marketplace/publish and awaiting Cursor's review (reported by the maintainer 2026-08-26). Cursor's intake is a private form review rather than a PR, so no submissionUrl exists to record — the one structural difference from cline/cline-marketplace-pr. The date is the day the manifests Cursor reads landed (65eb719, 2026-08-25), which is the earliest the act could have succeeded: a lower bound on an act reported the next day, not an observed timestamp. Do not resubmit; a duplicate submission is the harm this record exists to prevent."
         }
       ],
-      "coverageBoundary": "CallLint scans MCP server entries only. Cursor rules and editor settings are not covered.",
+      "coverageBoundary": "CallLint scans MCP server entries only. Cursor rules and editor settings are not covered. Cloud Agents, background agents, cloud subscriptions and event or timer wakeups (GitHub, Slack, Linear, cron) are not statically observable at all: what starts such an agent is decided in Cursor's cloud, not in a file on disk, so CallLint reports that authority as UNSUPPORTED rather than reading it as SAFE. The same holds for where a Cloud Agent runs and for what it changes when it is done. A Cloud Agent can start with no repository at all and run in a Cursor-managed cloud environment, so there is no config file to read the run out of; and its results can create or change a Cursor Origin repository, expose the live environment to a browser through port forwarding, or publish through a connected Vercel account. None of that leaves deterministic static evidence on this machine, so all of it is UNSUPPORTED too. Reading Cursor's MCP config tells you what one layer of Cursor's authority declares, never that the layers CallLint cannot see are safe.",
       "activation": {
         "whyHere": "Cursor gives MCP servers shell and filesystem authority inside the repository you have open, and `.cursor/mcp.json` is commonly committed — so a server entry travels to every collaborator who opens the project.",
         "installRef": "scan",
@@ -212,7 +228,9 @@
         },
         {
           "kind": "windsurf-mcp-marketplace",
-          "state": "AUDIT_REQUIRED"
+          "state": "BLOCKED",
+          "officialSource": "https://docs.devin.ai/desktop/cascade/mcp",
+          "blocker": "No public submission path exists. Audited 2026-08-27: the MCP documentation describes installing from the marketplace, adding anything missing by hand-editing `mcp_config.json`, and deep-linking an existing listing via `windsurf://windsurf-mcp-registry?serverName=`, but it documents no form, PR target, or intake URL by which a third party gets listed. Listings carrying a blue check are described as made by the parent service company, with no path given to obtain one. Blocked on the absence of a channel, not on a queue — so this is not a to-do, and there is nothing to wait for either. Two adjacent facts worth keeping: the windsurf.com docs now 307-redirect to `docs.devin.ai/desktop/...`, so this host ships as Devin Desktop and the old `codeium.com/windsurf` source is stale; and enterprise teams may point Cascade at a custom registry that must follow the official MCP registry schema, which CallLint is already published to. That makes this host reachable per-team through a registry we already satisfy, which is a different mechanism from a public listing and is why the row stays blocked rather than pending."
         }
       ],
       "coverageBoundary": "CallLint scans MCP server entries only. Windsurf rules and workflow settings are not covered.",
@@ -245,7 +263,7 @@
         "/harnesses/deepseek/workbuddy"
       ],
       "officialSources": [
-        "https://github.com/TencentCloud/workbuddy"
+        "https://cloud.tencent.com/product/workbuddy"
       ],
       "distributionPrimitives": [
         {
@@ -303,7 +321,8 @@
         },
         {
           "kind": "qwen-extension-conversion",
-          "state": "AUDIT_REQUIRED",
+          "state": "BLOCKED",
+          "blocker": "There is nothing to submit, and that is the audit's finding rather than an obstacle. Audited 2026-08-27. Qwen Code publishes no gallery or catalogue of its own; it installs FROM other hosts' shelves and converts on the way in — `qwen extensions install <marketplace>:<plugin>` reads a Claude Code marketplace and converts the Claude manifest to `qwen-extension.json`, translating agents, skills and tool mappings, while `qwen extensions install <owner>/<repo>` does the same for a Gemini extension, carrying MCP servers and context files across. `/extensions explore` browses the Gemini CLI and Claude Code galleries. So this row is derivative of shelves we already publish or are working toward, and submitting to it is not a thing a person can do. Deliberately NOT marked available: no probe has installed CallLint through Qwen, so reachability is inferred from the documented conversion rather than observed, and ADR 0007 admits only observed acts as evidence. What would settle it is one command on a machine with Qwen Code — `qwen extensions install calllint/calllint` — after which this becomes an evidence-backed availability claim rather than a blocked row. Kept out of the to-do list because the to-do list is for acts a human can perform on a channel, and this channel accepts none.",
           "note": "Qwen Code can convert Claude/Gemini extensions",
           "officialSource": "https://qwenlm.github.io/qwen-code-docs/en/users/extension/introduction/"
         }
@@ -349,7 +368,9 @@
         },
         {
           "kind": "openclaw-clawhub",
-          "state": "AUDIT_REQUIRED"
+          "state": "BLOCKED",
+          "officialSource": "https://docs.openclaw.ai/clawhub",
+          "blocker": "Blocked on a licence term, not on a missing channel — and the distinction is the point, because the mechanism here is real and one command long. Audited 2026-08-27. ClawHub hosts exactly three surfaces: Skills (a folder carrying `SKILL.md`), code plugins, and bundle plugins. It hosts no MCP servers, so the obvious reading of this row — publish the MCP server — has no target. But we already ship `skills/secure-agent-install/SKILL.md`, and `clawhub skill publish <path>` takes precisely that, with `--dry-run` first, so no new artifact would be needed. What stops it: publishing a skill to ClawHub releases it under `MIT-0`, and this repository is Apache-2.0. MIT-0 drops the attribution requirement and carries no patent grant, so the act would relicense a shipped artifact on strictly weaker terms than the repo it came from. That is an owner's decision about intellectual property, not an engineering step, and it cannot be inferred from the instruction to submit to shelves — so it is recorded here rather than performed. It also needs `clawhub login` (browser OAuth, `--device`, or a `clh_` token), which is an account only the owner has. DECIDED 2026-08-27: the owner declined, so this is settled rather than pending a decision. The alternative was checked before recording rather than assumed away, and it does not exist — ClawHub's skill format documents no `license` field and states in as many words that it `does not support per-skill license overrides`, with `All skills published on ClawHub are licensed under MIT-0`. So there is no way to list the skill on Apache-2.0 terms, and the channel is closed on a term we will not accept. Not a to-do and not a queue: nobody is reviewing anything, and re-running the audit will reach this same sentence. Two things that would reopen it, neither of which is work we can do: ClawHub adds a per-skill licence field, or it gains a surface that accepts what we actually ship. One route was deliberately left unexplored rather than silently dismissed — ClawHub also hosts code plugins, whose licence terms are documented separately from skills, but reaching it would mean building an OpenClaw plugin against their SDK with `openclaw.compat.pluginApi` and `openclaw.build.openclawVersion`, which is a new artifact and a new maintenance surface, not a submission. If that is ever wanted it should be decided on its own merits, not adopted as a workaround for a licence term."
         }
       ],
       "coverageBoundary": "CallLint scans MCP configuration only. Skills and exec permissions are not covered.",
@@ -374,10 +395,12 @@
       ],
       "configEvidence": [
         "~/.codex/config.toml",
-        "$CODEX_HOME/config.toml"
+        "<project>/.codex/config.toml"
       ],
-      "supportClass": "DISCOVERY_ONLY",
-      "truthfulCommands": [],
+      "supportClass": "NATIVE",
+      "truthfulCommands": [
+        "calllint scan --agent codex"
+      ],
       "canonicalPath": "/harnesses/codex",
       "legacyPaths": [
         "/harnesses/deepseek/codex"
@@ -398,9 +421,11 @@
           "blocker": "Do not create remote MCP just for public listing eligibility"
         }
       ],
-      "coverageBoundary": "CallLint does not yet auto-discover Codex configuration. The config path is documented but no extractor reads TOML, so Codex servers must be passed explicitly.",
+      "coverageBoundary": "CallLint reads the mcp_servers table from Codex TOML config. Other Codex settings in the same file are not interpreted.",
       "activation": {
-        "whyHere": "Codex is a local coding agent holding shell, file-patching and plugin authority in the same session, so an MCP server registered in its config.toml is reachable from a process that can already edit your working tree and run commands in it."
+        "whyHere": "Codex is a local coding agent holding shell, file-patching and plugin authority in the same session, so an MCP server registered in its config.toml is reachable from a process that can already edit your working tree and run commands in it.",
+        "installRef": "scan",
+        "firstSuccessAction": "Check that the report names each server from the `mcp_servers` table. Codex config is TOML, not JSON — if a server you expected is missing, the table was not read, and absence of a finding is not absence of risk."
       }
     },
     {
@@ -415,7 +440,9 @@
         "mcp"
       ],
       "configEvidence": [
-        "Config mechanism requires verification"
+        "~/.copilot/mcp-config.json",
+        ".mcp.json",
+        ".github/mcp.json"
       ],
       "supportClass": "DISCOVERY_ONLY",
       "truthfulCommands": [],
@@ -424,21 +451,26 @@
         "/harnesses/deepseek/copilot-cli"
       ],
       "officialSources": [
-        "https://github.com/github/gh-copilot"
+        "https://github.com/github/gh-copilot",
+        "https://docs.github.com/copilot/concepts/agents/copilot-cli/about-cli-plugins"
       ],
       "distributionPrimitives": [
         {
           "kind": "mcp-registry-discovery",
-          "upstream": "officialMcpRegistry",
-          "state": "AUDIT_REQUIRED",
-          "auditNote": "GitHub Copilot CLI MCP and Registry integration unclear"
+          "state": "BLOCKED",
+          "blocker": "GitHub Copilot CLI does not consume the Official MCP Registry, so there is no registry-discovery channel to submit to. Measured 2026-08-27 on copilot 1.0.80: `copilot mcp add` takes a command or URL with no registry lookup and no name resolution, `copilot mcp list/get` expose no search or discovery flag, and the string `registry.modelcontextprotocol.io` does not appear anywhere in the shipped platform binary — against a positive control on the same search, which finds `mcp-config.json` in that same app.js. Config is loaded only from the user file, the workspace file, or an installed plugin. This row previously carried `upstream: officialMcpRegistry`, which was a claim about a mechanism that does not exist; it is removed rather than left under a pending label, because `upstream` is the evidence arm HD-07 accepts from a channel claiming to be available to users."
         },
         {
           "kind": "github-copilot-plugin",
-          "state": "AUDIT_REQUIRED"
+          "state": "PENDING_UPSTREAM",
+          "officialSource": "https://docs.github.com/copilot/how-tos/copilot-cli/customize-copilot/plugins-marketplace",
+          "submission": { "date": "2026-08-27" },
+          "submissionUrl": "https://github.com/github/copilot-plugins/pull/80",
+          "liveUrl": null,
+          "note": "SUBMITTED 2026-08-27 — already made, do not redo. The date records the act of opening the PR, not its acceptance (ADR 0002). Opened as PR #80: one entry appended to `.github/plugin/marketplace.json`, +24/-0, one file, no existing entry altered. This was the third and final new external submission permitted by §89 (`MAX_NEW_EXTERNAL_SUBMISSIONS = 3`), after cline 2026-08-18 and cursor 2026-08-25 — the quota is now spent, and §87 forbids the watcher from opening a fourth. (`submission` carries only `date`: the schema forbids additional properties there, deliberately, so everything else about the act belongs in this note. I tried to put `channel` and a note inside the block and the schema rejected it — recorded because the next person will have the same instinct.) `.claude-plugin/marketplace.json` in that repo is a **git symlink** (mode `120000`, blob = `../.github/plugin/marketplace.json`, added upstream in PR #24) to the real manifest at `.github/plugin/marketplace.json` — editing the symlink is the likely mistake, and on Windows it is the *easy* mistake, because Git checks it out as a literal one-line text file containing the target path. Worth recording how nearly this was mis-measured: GitHub's contents API resolves the symlink server-side and serves the target's bytes, so `cmp` on the two API responses reports them byte-identical and the symlink invisible. Only the tree mode, or a checkout, reveals it. Expectation, recorded so nobody re-derives it from hope: all 20 pre-existing entries are GitHub/Microsoft first-party, and no externally-authored plugin addition has ever merged — 29 merged PRs, every `Add …` among them first-party. Meanwhile ~7 third-party plugin-add PRs sit open, the oldest open PR dating to 2026-01-24. So the queue demonstrably does not move for outsiders. It was still right to open: direct path/repo/URL installs are deprecated in favour of `plugin@marketplace`, which makes this PR the eventual only supported route. Audit resolved 2026-08-27 on copilot 1.0.80 (E-2), which required the 357 MB platform binary and so could not run in CI. Copilot CLI has a real plugin system — `copilot plugin install/list/uninstall`, plus `plugin marketplace add/browse` — and two marketplaces ship by default: `github/copilot-plugins` and `github/awesome-copilot`. A marketplace is a GitHub repo carrying `.claude-plugin/marketplace.json`, the same manifest format this repo already publishes for Claude Code, so the submission is a PR adding one entry, not a new artifact. Measured, not inferred: our plugin installs from a local path and `copilot plugin list` reports `calllint (v0.1.0)`, and after the `.mcp.json` fix `copilot mcp list` reports `calllint (local)` under Plugin servers. Direct path/repo/URL installs are deprecated with a warning that only `plugin@marketplace` installs will be supported, which makes this PR the eventual only supported route rather than a nicety. Ready but not yet submitted is therefore the accurate state, and this is that state's first real record."
         }
       ],
-      "coverageBoundary": "CallLint does not yet auto-discover Copilot CLI configuration.",
+      "coverageBoundary": "CallLint does not yet auto-discover Copilot CLI configuration. Copilot's review approval authority is a separate matter, and it is not covered either. Whether a Copilot review can satisfy a repository's required-approval rule is decided by enterprise, organization and repository administrator policy together with branch protection settings, and none of that is statically observable from this machine, so CallLint reports that authority as UNSUPPORTED rather than reading it as SAFE. The permission mode a session starts in, and the authority a session restores when it resumes after an unclean exit, are not statically observable either; and a declared permission posture is a declaration, never proof of what a runtime enforced. Review feedback and approval authority are two different things: a review comment carries information, while an approval can change whether code is allowed to merge. The GitHub Actions workflow CallLint can install for you is a pull-request check and never an approval — it cannot satisfy a required-approval rule, and it does not inspect one. Reading a Copilot MCP config tells you what one layer of Copilot's authority declares, and never that an unreadable layer is SAFE.",
       "activation": {
         "whyHere": "Copilot CLI runs in your shell with your credentials, so an MCP server it can call inherits the terminal session rather than a sandbox."
       }
@@ -485,7 +517,7 @@
           "submission": {
             "date": "2026-08-18"
           },
-          "note": "Existing PR #49 (open, verified 2026-08-23), do not create duplicate"
+          "note": "Existing PR #49 at cline/marketplace, do not create duplicate. Opened as a draft 2026-08-18 and marked ready for review 2026-08-26; it was ours to send, so it entered review only on the later date."
         }
       ],
       "coverageBoundary": "CallLint auto-discovers both Cline config files: the CLI's (~/.cline/data/settings/, relocatable via CLINE_DATA_DIR) and the VS Code extension's, which lives in per-extension globalStorage and is documented by no upstream page. Neither Cline's rules, hooks, skills, agents nor plugins directories are read, and ~/Documents/Cline/MCP/ holds installed server source rather than server registrations, so it is not a config path.",
@@ -506,10 +538,13 @@
         "tools"
       ],
       "configEvidence": [
-        "~/.gemini/config.json or similar"
+        "~/.gemini/settings.json",
+        "<project>/.gemini/settings.json"
       ],
-      "supportClass": "DEFERRED",
-      "truthfulCommands": [],
+      "supportClass": "NATIVE",
+      "truthfulCommands": [
+        "calllint scan --agent gemini-cli"
+      ],
       "canonicalPath": "/harnesses/gemini-cli",
       "officialSources": [
         "https://geminicli.com/docs/extensions/"
@@ -525,12 +560,14 @@
           "kind": "gemini-extension-gallery",
           "state": "AUDIT_REQUIRED",
           "officialSource": "https://geminicli.com/docs/extensions/",
-          "note": "Auto-discovery via GitHub topic + manifest"
+          "note": "Audit resolved 2026-08-27; the state stays unverified because what remains is our own work, not a queue. There is no submission here at all: the gallery automatically indexes public repositories and the docs say in as many words that you need not submit an issue or email anyone. Three conditions, quoted from the releasing guide: the extension is hosted in a public GitHub repository; the repository carries the `gemini-cli-extension` topic, which is what the crawler uses to find new extensions; and `gemini-extension.json` sits in the absolute root of the repository or the release archive. Crawling is daily and listing is conditional on passing validation. No git tag or release is required — `migratedTo` is the only transition that needs one. So the first condition already holds, the third is an artifact this repository does not yet have, and the second is a one-call metadata change. Ordering matters and is the reason this is not done: adding the topic first invites a daily crawler to validate a repository with no manifest in it, and a listing that depends on passing validation should not first be observed failing it. Manifest before topic."
         }
       ],
-      "coverageBoundary": "CallLint does not yet support Gemini CLI native discovery.",
+      "coverageBoundary": "CallLint scans the mcpServers map in Gemini CLI settings. OAuth token and server-enablement files are read for neither discovery nor verdicts.",
       "activation": {
-        "whyHere": "Gemini CLI exposes MCP servers as tools it may select autonomously, so registration and invocation are separated in time — the review has to happen at registration."
+        "whyHere": "Gemini CLI exposes MCP servers as tools it may select autonomously, so registration and invocation are separated in time — the review has to happen at registration.",
+        "installRef": "scan",
+        "firstSuccessAction": "Read the credential findings first. Gemini CLI keeps server registration in the same settings file as its own auth, so an entry that carries env keys is asking for authority the agent can spend later without asking again."
       }
     },
     {
@@ -550,7 +587,7 @@
       "truthfulCommands": [],
       "canonicalPath": "/harnesses/codebuddy",
       "officialSources": [
-        "https://cloud.tencent.com/product/codebuddy"
+        "https://cloud.tencent.com/product/acc"
       ],
       "distributionPrimitives": [
         {
@@ -581,18 +618,21 @@
         "tools"
       ],
       "configEvidence": [
-        "Documented config paths require verification"
+        "~/.config/opencode/opencode.json",
+        "<project>/opencode.json",
+        "<project>/opencode.jsonc"
       ],
-      "supportClass": "CONFIG_SCAN",
+      "supportClass": "NATIVE",
       "truthfulCommands": [
-        "calllint scan --config <path>"
+        "calllint scan --agent opencode"
       ],
       "canonicalPath": "/harnesses/opencode",
       "legacyPaths": [
         "/harnesses/deepseek/opencode"
       ],
       "officialSources": [
-        "https://github.com/opencode/opencode"
+        "https://opencode.ai/docs/mcp-servers/",
+        "https://github.com/anomalyco/opencode"
       ],
       "distributionPrimitives": [
         {
@@ -602,11 +642,11 @@
           "auditNote": "Open source project, Registry consumption not verified"
         }
       ],
-      "coverageBoundary": "Config path auto-discovery not yet supported. Schema generation ambiguity must be handled deterministically.",
+      "coverageBoundary": "CallLint scans local and remote servers under the root mcp key. {env:VAR} placeholders are recorded unresolved, never expanded against the host environment.",
       "activation": {
-        "whyHere": "OpenCode reaches MCP servers as tools, and its config path is not yet auto-discoverable, so the file that grants that authority is one you must name yourself.",
+        "whyHere": "OpenCode reaches MCP servers as tools, and its launch spec is a single command array under the root `mcp` key — one entry grants local execution authority with its own environment.",
         "installRef": "scan",
-        "firstSuccessAction": "Confirm the verdict header names the config file you meant to scan. OpenCode's path is not auto-discovered, so the file is one you named — and a scan that silently read a different file is answering a question you did not ask."
+        "firstSuccessAction": "Look at what the command array resolves to. OpenCode writes the executable and its arguments as one list, so a local script and a pinned package look alike until the verdict separates them."
       }
     },
     {
@@ -621,11 +661,13 @@
         "shell"
       ],
       "configEvidence": [
-        ".kiro/settings/mcp.json",
+        "<project>/.kiro/settings/mcp.json",
         "~/.kiro/settings/mcp.json"
       ],
-      "supportClass": "DEFERRED",
-      "truthfulCommands": [],
+      "supportClass": "NATIVE",
+      "truthfulCommands": [
+        "calllint scan --agent kiro"
+      ],
       "canonicalPath": "/harnesses/kiro",
       "officialSources": [
         "https://kiro.dev/docs/mcp/configuration/",
@@ -644,9 +686,11 @@
           "note": "Config paths are now documented by the vendor; a thin adapter for the mcpServers JSON is evaluable but unbuilt. Support stays unimplemented until a discovery adapter exists and is fixture-covered."
         }
       ],
-      "coverageBoundary": "CallLint does not yet support Kiro native discovery.",
+      "coverageBoundary": "CallLint scans MCP server entries in Kiro settings. Kiro steering files and hooks are not covered.",
       "activation": {
-        "whyHere": "Kiro grants MCP servers filesystem and shell authority from a project-local config, so a server entry can arrive with a cloned repository."
+        "whyHere": "Kiro grants MCP servers filesystem and shell authority from a project-local config, so a server entry can arrive with a cloned repository.",
+        "installRef": "scan",
+        "firstSuccessAction": "Scan the project config as well as the user one. `.kiro/settings/mcp.json` travels with the repository, so a server entry there was authored by whoever last pushed — not necessarily by you."
       }
     },
     {

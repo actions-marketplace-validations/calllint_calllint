@@ -24,7 +24,7 @@ MCP servers and agent skills. It performs deterministic static preflight
 inspection and returns SAFE, REVIEW, BLOCK, or UNKNOWN verdicts with evidence
 before execution — never executes the server it judges.
 
-The current stable release is 1.8.0 on the `latest` tag.
+The current stable release is 1.9.2 on the `latest` tag.
 
 ## Official MCP Registry
 
@@ -33,7 +33,7 @@ CallLint is published as a Tier-0 distribution primitive on the Official MCP Reg
 - **Registry ID**: io.github.calllint/calllint
 - **Package**: calllint-mcp
 - **State**: LIVE
-- **Version**: 0.2.0
+- **Version**: 0.2.1
 - **Registry URL**: https://registry.modelcontextprotocol.io/?q=calllint
 - **Tier Level**: 0 (Upstream Primitive)
 
@@ -52,7 +52,7 @@ Platforms that consume the Official MCP Registry can discover CallLint automatic
 
 **Distribution Primitives**:
   - mcp-stdio: AVAILABLE (upstream: officialMcpRegistry)
-  - claude-plugin: AUDIT_REQUIRED — https://code.claude.com/docs/en/plugin-marketplaces
+  - claude-plugin: AVAILABLE — https://code.claude.com/docs/en/plugin-marketplaces
 
 **Coverage Boundary**: CallLint scans MCP server entries only. Skills, hooks and permission settings in the same file are not covered.
 
@@ -81,9 +81,9 @@ Platforms that consume the Official MCP Registry can discover CallLint automatic
 
 **Distribution Primitives**:
   - mcp-stdio: AUDIT_REQUIRED (upstream: officialMcpRegistry)
-  - cursor-plugin: AUDIT_REQUIRED — https://cursor.com/marketplace
+  - cursor-plugin: PENDING_UPSTREAM — https://cursor.com/marketplace
 
-**Coverage Boundary**: CallLint scans MCP server entries only. Cursor rules and editor settings are not covered.
+**Coverage Boundary**: CallLint scans MCP server entries only. Cursor rules and editor settings are not covered. Cloud Agents, background agents, cloud subscriptions and event or timer wakeups (GitHub, Slack, Linear, cron) are not statically observable at all: what starts such an agent is decided in Cursor's cloud, not in a file on disk, so CallLint reports that authority as UNSUPPORTED rather than reading it as SAFE. The same holds for where a Cloud Agent runs and for what it changes when it is done. A Cloud Agent can start with no repository at all and run in a Cursor-managed cloud environment, so there is no config file to read the run out of; and its results can create or change a Cursor Origin repository, expose the live environment to a browser through port forwarding, or publish through a connected Vercel account. None of that leaves deterministic static evidence on this machine, so all of it is UNSUPPORTED too. Reading Cursor's MCP config tells you what one layer of Cursor's authority declares, never that the layers CallLint cannot see are safe.
 
 ### VS Code (Microsoft)
 
@@ -110,7 +110,7 @@ Platforms that consume the Official MCP Registry can discover CallLint automatic
 
 **Distribution Primitives**:
   - mcp-stdio: AUDIT_REQUIRED (upstream: officialMcpRegistry)
-  - windsurf-mcp-marketplace: AUDIT_REQUIRED
+  - windsurf-mcp-marketplace: BLOCKED — https://docs.devin.ai/desktop/cascade/mcp
 
 **Coverage Boundary**: CallLint scans MCP server entries only. Windsurf rules and workflow settings are not covered.
 
@@ -140,7 +140,7 @@ Platforms that consume the Official MCP Registry can discover CallLint automatic
 
 **Distribution Primitives**:
   - mcp-stdio: AUDIT_REQUIRED (upstream: officialMcpRegistry)
-  - qwen-extension-conversion: AUDIT_REQUIRED — https://qwenlm.github.io/qwen-code-docs/en/users/extension/introduction/
+  - qwen-extension-conversion: BLOCKED — https://qwenlm.github.io/qwen-code-docs/en/users/extension/introduction/
 
 **Coverage Boundary**: CallLint scans MCP server entries only. Other Qwen Code settings in the same file are not covered.
 
@@ -155,39 +155,39 @@ Platforms that consume the Official MCP Registry can discover CallLint automatic
 
 **Distribution Primitives**:
   - mcp-stdio: AUDIT_REQUIRED (upstream: officialMcpRegistry)
-  - openclaw-clawhub: AUDIT_REQUIRED
+  - openclaw-clawhub: BLOCKED — https://docs.openclaw.ai/clawhub
 
 **Coverage Boundary**: CallLint scans MCP configuration only. Skills and exec permissions are not covered.
 
 ### OpenAI Codex (OpenAI)
 
 - **Priority**: P2
-- **Support Class**: DISCOVERY_ONLY
+- **Support Class**: NATIVE
 - **Authority Surfaces**: mcp, tools, filesystem, shell, plugins
-- **Config Paths**: ~/.codex/config.toml, $CODEX_HOME/config.toml
-- **Scan Commands**: N/A
+- **Config Paths**: ~/.codex/config.toml, <project>/.codex/config.toml
+- **Scan Commands**: calllint scan --agent codex
 - **Canonical URL**: https://calllint.com/harnesses/codex
 
 **Distribution Primitives**:
   - mcp-stdio: AUDIT_REQUIRED (upstream: officialMcpRegistry)
   - openai-plugin: BLOCKED
 
-**Coverage Boundary**: CallLint does not yet auto-discover Codex configuration. The config path is documented but no extractor reads TOML, so Codex servers must be passed explicitly.
+**Coverage Boundary**: CallLint reads the mcp_servers table from Codex TOML config. Other Codex settings in the same file are not interpreted.
 
 ### GitHub Copilot CLI (GitHub)
 
 - **Priority**: P2
 - **Support Class**: DISCOVERY_ONLY
 - **Authority Surfaces**: shell, cli, mcp
-- **Config Paths**: Config mechanism requires verification
+- **Config Paths**: ~/.copilot/mcp-config.json, .mcp.json, .github/mcp.json
 - **Scan Commands**: N/A
 - **Canonical URL**: https://calllint.com/harnesses/copilot-cli
 
 **Distribution Primitives**:
-  - mcp-registry-discovery: AUDIT_REQUIRED (upstream: officialMcpRegistry)
-  - github-copilot-plugin: AUDIT_REQUIRED
+  - mcp-registry-discovery: BLOCKED
+  - github-copilot-plugin: PENDING_UPSTREAM — https://docs.github.com/copilot/how-tos/copilot-cli/customize-copilot/plugins-marketplace
 
-**Coverage Boundary**: CallLint does not yet auto-discover Copilot CLI configuration.
+**Coverage Boundary**: CallLint does not yet auto-discover Copilot CLI configuration. Copilot's review approval authority is a separate matter, and it is not covered either. Whether a Copilot review can satisfy a repository's required-approval rule is decided by enterprise, organization and repository administrator policy together with branch protection settings, and none of that is statically observable from this machine, so CallLint reports that authority as UNSUPPORTED rather than reading it as SAFE. The permission mode a session starts in, and the authority a session restores when it resumes after an unclean exit, are not statically observable either; and a declared permission posture is a declaration, never proof of what a runtime enforced. Review feedback and approval authority are two different things: a review comment carries information, while an approval can change whether code is allowed to merge. The GitHub Actions workflow CallLint can install for you is a pull-request check and never an approval — it cannot satisfy a required-approval rule, and it does not inspect one. Reading a Copilot MCP config tells you what one layer of Copilot's authority declares, and never that an unreadable layer is SAFE.
 
 ### Cline (Open Source)
 
@@ -207,17 +207,17 @@ Platforms that consume the Official MCP Registry can discover CallLint automatic
 ### Gemini CLI (Google)
 
 - **Priority**: P2
-- **Support Class**: DEFERRED
+- **Support Class**: NATIVE
 - **Authority Surfaces**: mcp, tools
-- **Config Paths**: ~/.gemini/config.json or similar
-- **Scan Commands**: N/A
+- **Config Paths**: ~/.gemini/settings.json, <project>/.gemini/settings.json
+- **Scan Commands**: calllint scan --agent gemini-cli
 - **Canonical URL**: https://calllint.com/harnesses/gemini-cli
 
 **Distribution Primitives**:
   - mcp-stdio: AUDIT_REQUIRED (upstream: officialMcpRegistry)
   - gemini-extension-gallery: AUDIT_REQUIRED — https://geminicli.com/docs/extensions/
 
-**Coverage Boundary**: CallLint does not yet support Gemini CLI native discovery.
+**Coverage Boundary**: CallLint scans the mcpServers map in Gemini CLI settings. OAuth token and server-enablement files are read for neither discovery nor verdicts.
 
 ### CodeBuddy (Tencent)
 
@@ -237,31 +237,31 @@ Platforms that consume the Official MCP Registry can discover CallLint automatic
 ### OpenCode (Open Source)
 
 - **Priority**: P3
-- **Support Class**: CONFIG_SCAN
+- **Support Class**: NATIVE
 - **Authority Surfaces**: mcp, tools
-- **Config Paths**: Documented config paths require verification
-- **Scan Commands**: calllint scan --config <path>
+- **Config Paths**: ~/.config/opencode/opencode.json, <project>/opencode.json, <project>/opencode.jsonc
+- **Scan Commands**: calllint scan --agent opencode
 - **Canonical URL**: https://calllint.com/harnesses/opencode
 
 **Distribution Primitives**:
   - mcp-stdio: AUDIT_REQUIRED (upstream: officialMcpRegistry)
 
-**Coverage Boundary**: Config path auto-discovery not yet supported. Schema generation ambiguity must be handled deterministically.
+**Coverage Boundary**: CallLint scans local and remote servers under the root mcp key. {env:VAR} placeholders are recorded unresolved, never expanded against the host environment.
 
 ### Kiro (AWS)
 
 - **Priority**: P2
-- **Support Class**: DEFERRED
+- **Support Class**: NATIVE
 - **Authority Surfaces**: mcp, filesystem, shell
-- **Config Paths**: .kiro/settings/mcp.json, ~/.kiro/settings/mcp.json
-- **Scan Commands**: N/A
+- **Config Paths**: <project>/.kiro/settings/mcp.json, ~/.kiro/settings/mcp.json
+- **Scan Commands**: calllint scan --agent kiro
 - **Canonical URL**: https://calllint.com/harnesses/kiro
 
 **Distribution Primitives**:
   - mcp-stdio: AUDIT_REQUIRED (upstream: officialMcpRegistry)
   - kiro-workspace-config: AUDIT_REQUIRED
 
-**Coverage Boundary**: CallLint does not yet support Kiro native discovery.
+**Coverage Boundary**: CallLint scans MCP server entries in Kiro settings. Kiro steering files and hooks are not covered.
 
 ### Continue (Continue)
 

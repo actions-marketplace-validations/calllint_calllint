@@ -6,15 +6,182 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) from 1.0.0
 onward. While pre-1.0, minor versions may include breaking changes.
 
 `MCPGuard` was the internal codename for this project; the public product is
-**CallLint** (see ADR 0008).
+**CallLint**. (The "see ADR 0008" citation that stood here was stale: no ADR 0008
+records the rename in either series — `artifacts/adr/` runs 0001–0010 and its 0008
+is about de-listing, `docs/adr/` starts at 0018. Removed rather than re-pointed,
+because the sentence needs no citation to be true.)
 
 ## [Unreleased]
 
-### Added
+### Fixed
+
+- Make local security checks use the remote main baseline by default and reject
+  missing comparison history instead of silently switching baselines.
+- Run Windows shell regression tests through Git Bash and report missing shell
+  tools directly. Preserve the selected Node version in child processes.
+- Report CI failures by their actual check and fail website deployment
+  verification when no deployment URL is available.
+
+## [1.9.2] — 2026-10-23
 
 ### Fixed
 
+- Recognize Windows drive and user roots written with forward slashes, including
+  Docker bind-mount host sources. Preserve the original host path as evidence,
+  existing mixed-separator findings, workspace exclusions, and named volumes.
+  New positive and negative fixtures and detector tests cover the repaired cases.
+- Scope the distribution-only zero-semantic-diff gate to distinguish isolated
+  detector maintenance (ADR 0100). Forbidden-field and identity-coupling checks
+  still apply; mixed distribution/security changes retain strict zero-diff checks.
+- Include the intervening main-branch hardening of resumable registry ingestion,
+  stale human-panel sessions, release-ancestry response bounds, and usage-report
+  completeness and Cloudflare credential preflight.
+
+### Maintenance
+
+- Install the Experience Evolution advisory Skill and a CallLint-only adapter.
+  The Skill does not participate in verdicts or run automatically in CI.
+- Publish the same scanner repair in `calllint-mcp@0.2.1`; synchronize its package,
+  handshake, registry manifest, and generated distribution version references.
+
+Verdicts remain deterministic static assessments. UNKNOWN remains UNKNOWN;
+this release does not establish runtime safety or eliminate all detection errors.
+
+## [1.9.1] — 2026-08-27
+
+A same-day patch on 1.9.0, and the reason is uncomfortable enough to state plainly:
+1.9.0's own release note claimed that from then on, a continued absence of telemetry
+ingest would be a finding rather than an explanation. Measuring that claim against
+the published tarball — hours later — showed the delivery path it shipped could
+never have worked. This release is what makes 1.9.0's sentence true.
+
+### Fixed
+
+- **Telemetry was never ingestible — two independent contract breaks, neither
+  visible to any existing test.** 1.9.0 shipped the delivery path and the endpoint
+  answers, but the ingest worker refused every batch the CLI sent:
+  `createBatch` truncated the batch digest to 32 hex chars while
+  `apps/usage-worker` requires 64 (`invalid_batch_id`), and the CLI's central emit
+  site never stamped a timestamp, so `sanitizeEvent` defaulted it to `""` and the
+  worker refused that too (`invalid_timestamp`). Either alone discards the whole
+  batch. Measured against the published `calllint@1.9.0` tarball by capturing its
+  real POST body and replaying it through the worker's own validator.
+
+  Both halves had full, green test coverage the entire time. `apps/cli/test`
+  asserted `/^[0-9a-f]{32}$/` and used `timestamp: ""` as its fixture;
+  `apps/usage-worker/test` required `/^[0-9a-f]{64}$/` and a real ISO instant.
+  Each suite pinned its own belief and nothing imported both, which is this
+  project's dominant fault class — a guard that cannot observe its subject. The
+  crossing check now exists as
+  `tests/invariants/telemetry-wire-contract.invariants.test.ts`, running the real
+  producer through the real validator, with negative controls for both legs.
+
+  Consequence for the record: **no published version of CallLint has ever
+  delivered an ingestible telemetry event.** "No telemetry ingested yet" was
+  therefore never evidence about users, and does not become evidence until a
+  release carries this fix.
+
+## [1.9.0] — 2026-08-27
+
+Closes the gap this section spent nine days describing. Everything below had been
+on `main` since `v1.8.0` (2026-08-18) while `calllint@1.8.0` remained the latest
+npm release, so **no user had any of it** — 35 commits' worth. That gap was
+deliberate (the release is batched), and it was also why `no telemetry ingested
+yet` read as a correct description of the world rather than a defect: until this
+release, the published artifact carried no delivery path at all. With 1.9.0 it
+does, so that reading stops being free — a continued absence of ingest now means
+something and is tracked as O-1 rather than explained away.
+
+> Measured hours later, and it meant something immediately: the delivery path
+> 1.9.0 ships is rejected by the ingest worker on every batch. See the `Fixed`
+> entry under Unreleased. The sentence above is left standing because it was the
+> reasoning at the time and it is what prompted the measurement that falsified it.
+
+### Added
+
+- **Global Agent Distribution Authority (new19–new20).** One source of truth,
+  `apps/web/data/distribution-surfaces.json`, describing 31 distribution
+  primitives across 18 agent hosts. Every other distribution surface — 31
+  projections including per-host pages, `scripts/distribution-sources.json`, and
+  the agent-readable manifests — is **generated** from it (`pnpm gen:distribution`)
+  and byte-compared in CI (`pnpm check:distribution-drift`), so a hand edit to a
+  projection fails rather than silently diverging. Channel state is explicit
+  (`AVAILABLE` / `AUDIT_REQUIRED` / `BLOCKED` / `PENDING_UPSTREAM`) — an
+  unverified channel is never presented as available.
+- **Harness Distribution Surface (H0–H8)** — three new host extractors, eight
+  public per-host pages, and a truth gate that checks the claims those pages make.
+- **Authority Model v2 vocabulary** (`packages/types/src/authority.ts`) — a
+  five-layer model, append-only, no schema change and no verdict movement.
+  `Entrypoint` is the name for "what starts the agent"; the pre-existing
+  `TRIGGER_IDS` keep their distinct meaning ("when should CallLint preflight").
+- **First-run telemetry consent on an interactive TTY** — CallLint asks once,
+  and only an explicit `y`/`yes` enables anything. Silent in CI, when piped,
+  under `--json`/`--sarif`, and under `CALLLINT_TELEMETRY=0`; a refusal is
+  persisted so the question is asked at most once. Collection stays opt-in and
+  off by default.
+- **Published telemetry disclosure.** `README.md` and `apps/cli/README.md` now
+  state what an event may carry, what is never sent, and how to turn it off.
+  Previously the only written explanation lived in `docs/`, which is gitignored —
+  real, reviewed, and unreachable by CI, by the npm tarball, and by any reader.
+  `pnpm check:public-copy` check 26 holds this in place, and derives the
+  requirement from whether `apps/cli/src/consent.ts` actually ships.
+- **Trust Index Cumulative Coverage Amendment v1 (G1–G5)** — sticky retention so
+  a page already served is not evicted by a later cohort selection.
+- **Release ancestry gates (AC-32).** Every publish path — not just `mcp-v*` — is
+  gated on the released commit descending from `main`, asked of the GitHub compare
+  API rather than `git merge-base` (the release checkout is depth-1, so an
+  authentic commit looks unreachable locally). npm versions are immutable, so
+  this fails closed.
+- **Cline config discovery** and a `kiro` discovery test suite (15 tests; the
+  extractor already worked — the gap was coverage, not function).
+
+### Fixed
+
+- **The private usage report was world-readable at its `pages.dev` hostname**
+  (new18 §29). Cloudflare Access binds to a hostname, and the policy covered only
+  the custom domain. Closed inside the deployment — `apps/usage-worker/src/pages-entry.js`
+  ships as `_worker.js` (Pages advanced mode) and 301s every non-canonical host,
+  which also covers the preview wildcard that both account-level options miss.
+  `robots.txt` is deliberately still served there, so the hostname keeps a
+  `Disallow`.
+- **Two workflows whose green meant nothing.** `trust-ingest` was missing
+  `pnpm build`, so the cohort-100 expansion sat unapplied for two weeks while the
+  run reported success; and the Access probe could not distinguish "gated" from
+  "dead", so a gate in front of an empty origin looked healthy. Liveness now comes
+  from the deploy's own output, and `Deployment complete` is asserted *positively*
+  — an empty log satisfies "no error appeared".
+- **`apps/cli/README.md` was outside the public-copy gate** — the copy npm renders
+  on the package page was the least-governed public surface this project has.
+  Adding it to the governed set immediately surfaced a latent overclaim
+  (`guaranteed safe`), now reworded.
+- **An `APPDATA` isolation leak in three config extractors**, which let a test
+  read the developer's real machine state.
+- **Watcher body churn** — per-request tokens were being read as upstream product
+  changes. 12 normalization rules, each derived from a byte diff of two fetches
+  of the same URL seconds apart.
+- **Four dead `officialSources` URLs**, measured per URL rather than in bulk.
+- **Every host page now says what CallLint does**, not just the nine that shipped
+  a command.
+- **The bundled plugin's MCP server was silently absent on Claude Code and Copilot
+  CLI.** `plugins/calllint/` shipped its manifest as `mcp.json` — Cursor's filename —
+  with no `.mcp.json`, so both hosts loaded the plugin, reported it enabled, and
+  registered no server: `claude mcp list` answered *No MCP servers configured* for a
+  plugin that said it was installed. Fixed additively (`.mcp.json` added, `mcp.json`
+  retained for Cursor). The install probe was itself blind to this — its four steps
+  were all passing while the product was unreachable — so it gained a fifth step that
+  asserts `✔ Connected` rather than inferring it from a successful install.
+- **The telemetry disclosure the consent prompt depends on was unpublished** (O-2),
+  and CallLint asked for consent to something a reader could not look up.
+
 ### Changed
+
+- **The Adoption Signals homepage surface was withdrawn.** It was integrated (U7)
+  and then removed in the same release window; net effect is that it does not
+  ship. *(The reason recorded at the time — that the Pages project cannot run
+  Functions at all — was falsified on 2026-08-20: `calllint-www` does run
+  Functions for the routes in `_routes.json`. The withdrawal stands; its original
+  explanation does not.)*
+- `pnpm check:public-copy` governs two more files and one more property (above).
 
 ## [1.8.0] — 2026-08-18 — Phase 2.4-B gate closure + Trust Index D1-D3 + R-9 backup
 

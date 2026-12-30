@@ -91,7 +91,12 @@ const factsPath = path.join(repoRoot, "project-facts.json")
 const PUBLIC_WEB_ROOT = "apps/web/public"
 const PUBLIC_EXTENSIONS = [".html", ".md", ".txt"]
 /** Governed copy outside the web root: the repo's own public front door. */
-const EXTRA_PUBLIC_FILES = ["README.md"]
+// `apps/cli/README.md` is the copy npm RENDERS on the package page — the most-read
+// surface this project has, and it was outside this gate until 2026-08-27. It is
+// public copy by every definition the gate already uses, so it joins the governed
+// set rather than getting a carve-out (check 26 needs it, and so does every
+// overclaim/safety-phrase check that was silently skipping it).
+const EXTRA_PUBLIC_FILES = ["README.md", "apps/cli/README.md"]
 /** Public GitHub surfaces — the issue chooser is public product copy (see check 23). */
 const ISSUE_TEMPLATE_DIR = ".github/ISSUE_TEMPLATE"
 
@@ -341,6 +346,12 @@ console.log("")
   const readme = files.find((f) => f.rel === "README.md")
   if (!readme) ok("README.md not in guarded set (skipped)")
   else {
+    const oldAuthorityClaim = /an agent['’]s power is the union of its tools['’] permissions/i
+    const observableAuthorityClaim = /authority\s+a\s+tool\s+configuration\s+grants\s+is\s+the\s+union\s+of\s+the\s+permissions\s+and\s+capabilities\s+calllint\s+can\s+observe/i
+    const runtimeBoundary = /does not claim to observe an agent['’]s total runtime or cloud authority/i
+    if (oldAuthorityClaim.test(readme.text)) fail("README still equates total agent power with tool permissions")
+    else if (!observableAuthorityClaim.test(readme.text) || !runtimeBoundary.test(readme.text)) fail("README must state observable tool/config authority and the runtime/cloud boundary")
+    else ok("README distinguishes observable tool authority from total runtime authority")
     // Matches "stable `0.3.x` line" / "stable 0.3.x line" / "the 0.3.x line"
     // i.e. a specific minor segment declared as the stable line.
     const hardcodedStableLine = /stable\s*`?\d+\.\d+\.x`?\s+line/i
@@ -792,10 +803,13 @@ console.log("")
 
 // 24. new18 §29 — the private usage surface must not leak into any public surface.
 //
-//   §29 is fail-closed: Cloudflare Access on `usage.calllint.com` cannot be verified from CI,
-//   so the report ships as a workflow artifact and the host is not published. §29 then names
-//   nine surfaces private usage "must never appear in": calllint.com nav, footer, README,
-//   llms.txt, llms-full.txt, sitemap, robots, agent instructions, harness pages.
+//   §29 WAS fail-closed: Cloudflare Access on `usage.calllint.com` could not be verified from
+//   CI, so the report initially shipped as an artifact only. On 2026-08-24, Access was
+//   manually configured and verified (artifacts/authority-distribution-closure/CLOUDFLARE_ACCESS_ACTION.md),
+//   satisfying §29's requirement. The workflow can now deploy to the authenticated host.
+//
+//   §29 then names nine surfaces private usage "must never appear in": calllint.com nav,
+//   footer, README, llms.txt, llms-full.txt, sitemap, robots, agent instructions, harness pages.
 //
 //   That prohibition held before this check existed — and nothing enforced it. An unguarded
 //   true statement is one careless edit from being a false one, and the failure is silent:
@@ -902,24 +916,58 @@ console.log("")
     fail(`check 24: ${wfRel} not found — §28 requires the workflow to exist in-repo`)
   } else {
     const wf = fs.readFileSync(wfAbs, "utf8")
-    const PUBLISH_STEPS = [
+
+    // After Access verification (2026-08-24), §29 permits Cloudflare Pages deploy
+    // to the authenticated host, BUT ONLY IF the workflow itself verifies the gate.
+    // A deploy without an automated gate-check is a fail-open posture: if Access
+    // gets deleted, the deploy keeps running and the report becomes public. So:
+    //
+    //   - Cloudflare wrangler deploy is PERMITTED, but ONLY when a verification step
+    //     is present that probes the host unauthenticated and fails if content leaks.
+    //   - GitHub Pages and repo commits are FORBIDDEN (still public surfaces).
+    //   - upload-artifact is REQUIRED (operator must have local access to the report).
+    //
+    // The fail-closed discipline: CI cannot read the Access policy object, but it
+    // CAN observe its effect — an unauthenticated GET must land on the sign-in gate.
+    const FORBIDDEN_ALWAYS = [
       ["actions/deploy-pages", "deploys to GitHub Pages"],
-      ["cloudflare/wrangler-action", "deploys via wrangler"],
-      ["wrangler pages deploy", "deploys via wrangler pages"],
       ["peaceiris/actions-gh-pages", "pushes to a Pages branch"],
       ["git push", "commits back to the repo"],
       ["git commit", "commits back to the repo"],
     ]
-    const found = PUBLISH_STEPS.filter(([t]) => wf.includes(t))
-    if (found.length > 0) {
-      for (const [t, why] of found) {
-        fail(`private usage report ${why} via "${t}" in ${wfRel} — new18 §29 permits an artifact only`)
+    const forbidden = FORBIDDEN_ALWAYS.filter(([t]) => wf.includes(t))
+    if (forbidden.length > 0) {
+      for (const [t, why] of forbidden) {
+        fail(`private usage report ${why} via "${t}" in ${wfRel} — §29 forbids public Pages and repo commits`)
       }
-    } else if (!wf.includes("actions/upload-artifact")) {
-      fail(`${wfRel} has no upload-artifact step; §29 requires the report to exist as a private artifact`)
-    } else {
-      ok(`private usage report is artifact-only (upload-artifact present, no deploy or commit path) — new18 §29`)
     }
+
+    // Cloudflare deploy is only allowed when a verification step is present.
+    const hasCloudflareDeploy =
+      wf.includes("wrangler pages deploy") || wf.includes("cloudflare/wrangler-action")
+    const hasAccessVerification = wf.includes("Verify Access gate is enforcing")
+
+    if (hasCloudflareDeploy && !hasAccessVerification) {
+      fail(
+        `${wfRel} deploys via wrangler but has no "Verify Access gate is enforcing" step — ` +
+          `§29 permits Cloudflare deploy only when the workflow itself checks the gate`
+      )
+    }
+
+    if (!wf.includes("actions/upload-artifact")) {
+      fail(`${wfRel} has no upload-artifact step; §29 requires the report to exist as a workflow artifact`)
+    }
+
+    if (hasCloudflareDeploy && hasAccessVerification) {
+      ok(
+        `private usage report follows §29: artifact uploaded, Cloudflare deploy with gate verification, ` +
+          `no public Pages/commits`
+      )
+    } else if (!hasCloudflareDeploy) {
+      ok(`private usage report follows §29: artifact uploaded, no deploy path (fail-closed)`)
+    }
+    /* hasCloudflareDeploy && !hasAccessVerification already failed above — no ok() here,
+     * so the gate never prints a checkmark for a state it just rejected. */
   }
 }
 
@@ -1017,6 +1065,48 @@ console.log("")
       } else {
         for (const o of offenders) fail(`host page omits governed trust copy (new20 §13): ${o}`)
       }
+    }
+  }
+}
+
+// 26. O-2 — shipped telemetry behaviour must be described on a PUBLISHED surface.
+//
+// The subject is DERIVED, not hardcoded: the requirement exists only while the CLI
+// actually ships a consent prompt. `apps/cli/src/consent.ts` is the behaviour; the
+// two READMEs are the only copy that reaches a user (the website is a separate
+// surface, and `docs/` is gitignored, so a privacy note written there is
+// unreachable by CI, by the tarball, and by any reader).
+//
+// Why this gate exists: consent is the first user-visible telemetry behaviour this
+// product has, and it landed (#343) while ZERO published surface mentioned
+// telemetry. `apps/cli/README.md` is the load-bearing one — it is the file npm
+// renders on the package page.
+//
+// The mirror-image of `scan --config`, which was advertised on eight surfaces while
+// nothing read it. Here the behaviour ships and nothing describes it.
+{
+  const consentPath = path.join(repoRoot, "apps/cli/src/consent.ts")
+  if (!fs.existsSync(consentPath)) {
+    ok("check 26: no consent prompt ships (apps/cli/src/consent.ts absent) — no disclosure owed")
+  } else {
+    // Each required concept is a LIST of accepted spellings: the gate must assert
+    // the disclosure, not dictate one sentence, or it becomes a prose test that
+    // reds on a rewording while the property holds.
+    const required = [
+      ["opt-in / off by default", [/opt-in/i, /off by default/i]],
+      ["the kill-switch env var", [/CALLLINT_TELEMETRY/]],
+      ["how to turn it off", [/telemetry disable/i, /telemetry status/i]],
+      ["what is never sent", [/never sent/i, /never (?:be )?(?:sent|collected|transmitted)/i]],
+    ]
+    for (const rel of ["README.md", "apps/cli/README.md"]) {
+      const f = files.find((x) => x.rel === rel)
+      if (!f) {
+        fail(`check 26: ${rel} not in the guarded set, so shipped consent behaviour cannot be verified as disclosed`)
+        continue
+      }
+      const missing = required.filter(([, alts]) => !alts.some((re) => re.test(f.text))).map(([label]) => label)
+      if (missing.length === 0) ok(`check 26: ${rel} discloses opt-in telemetry (O-2)`)
+      else fail(`check 26: ${rel} ships a consent prompt but omits: ${missing.join(", ")} (O-2)`)
     }
   }
 }

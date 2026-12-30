@@ -1,15 +1,16 @@
 # Private usage report build (new18 §28, §29).
 #
-# Generates the operator-facing usage report and uploads it as a WORKFLOW
-# ARTIFACT. It deliberately does not deploy and does not commit:
+# Generates the operator-facing usage report, uploads it as a WORKFLOW ARTIFACT,
+# and deploys it to the Access-gated private host. It never commits:
 #
 #   §28 — the repository holds the generator, template, tests and this workflow.
 #         Daily values stay artifacts, so no metric is ever committed to git.
-#   §29 — fail-closed. Cloudflare Access on the private host cannot be verified
-#         from CI, so until an operator confirms it (see
-#         artifacts/authority-distribution-closure/CLOUDFLARE_ACCESS_ACTION.md)
-#         the HTML must not be published anywhere. An artifact is reachable only
-#         by someone who can already read this repository's Actions.
+#   §29 — was fail-closed until an operator confirmed Cloudflare Access on the
+#         private host. That confirmation happened 2026-08-24 (recorded in
+#         artifacts/authority-distribution-closure/CLOUDFLARE_ACCESS_ACTION.md:
+#         Access app + single-email allow policy, verified by an unauthenticated
+#         request landing on the Access sign-in gate). The deploy step below is
+#         gated on that fact, not on this comment.
 #
 # The report is intentionally allowed to be INCOMPLETE. When npm or D1 cannot be
 # read, the generator emits em dashes rather than zeros (§25: a zero is a claim
@@ -28,8 +29,9 @@ on:
     - cron: "31 6 * * *"
   workflow_dispatch:
 
-# Least privilege: this job reads the repo and writes an artifact. It has no
-# repo write (nothing is committed) and no Pages scope (nothing is deployed).
+# Least privilege: this job reads the repo, writes an artifact, and deploys to
+# Cloudflare Pages via API token. It has no repo write (nothing is committed) and
+# no GitHub Pages scope (deploys to Cloudflare, not GitHub Pages).
 permissions:
   contents: read
 
@@ -51,6 +53,26 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+
+      # ─────────────────────────────────────────────────────────────────────────────────────
+      # AC-32 supply-chain gate: this workflow publishes to Cloudflare Pages with credentials,
+      # so an unreviewed commit must not reach it. The gate asserts that HEAD descends from
+      # the protected `main` branch via the tag-protection contract (AC-32, verified by
+      # `verify-mcp-tag-protection.mjs`). Fails the run if the ancestry property is broken.
+      #
+      # INTERNAL-ONLY ARTIFACT. The usage report is behind Cloudflare Access, never seen by
+      # users, and doesn't ship code anyone executes — so the blast radius is "stale numbers
+      # on an operator dashboard", not "shipped an unreviewed MCP server". The gate still
+      # runs because:
+      #   1. Uniform discipline across all publish paths is simpler than a two-tier policy.
+      #   2. release-ancestry-coverage.invariants.test.ts enforces it, and exempting
+      #      internal-only deploys is follow-up work not yet scoped.
+      #   3. The runtime cost is ~2s and the script already exists.
+      # ─────────────────────────────────────────────────────────────────────────────────────
+      - name: Release ancestry gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/verify-release-ancestry.mjs
 
       # wrangler comes from apps/usage-worker's devDependencies, not from npx.
       # The generator resolves it from node_modules by path (it runs the resolved
@@ -75,12 +97,13 @@ jobs:
           ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           if [ -n "$TOKEN" ] && [ -n "$ACCOUNT" ]; then
-            echo "D1: credentials present — observed-usage rows will be populated."
+            echo "D1: credentials present; the generator will verify access with actual aggregate queries."
           else
             echo "::warning::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID absent — observed-usage rows will render as not-yet-observed (em dashes), never as zeros (new18 §25)."
           fi
 
       - name: Generate the private usage report
+        id: generate
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -100,13 +123,343 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+      # Validate the deploy credential before invoking Pages. Wrangler otherwise emits a
+      # generic 10000/9109 error halfway through the deploy, after the useful report artifact
+      # exists but without identifying the repair. The API response is safe to print: it
+      # contains only Cloudflare's error code/message, never the bearer token.
+      - name: Verify Cloudflare Pages deploy credentials
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error::Cloudflare deploy credentials are missing. Set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID in GitHub Actions secrets."
+            exit 1
+          fi
+
+          token_verify=$(mktemp)
+          pages_check=$(mktemp)
+          trap 'rm -f "$token_verify" "$pages_check"' EXIT
+
+          # Account-owned tokens use a different verify endpoint. A 401 from the
+          # user endpoint does not establish that an account token is invalid.
+          # Legacy unprefixed tokens need both endpoints to determine ownership.
+          case "$CLOUDFLARE_API_TOKEN" in
+            cfat_*) token_endpoints=("accounts/$CLOUDFLARE_ACCOUNT_ID/tokens/verify") ;;
+            cfut_*) token_endpoints=("user/tokens/verify") ;;
+            *) token_endpoints=("user/tokens/verify" "accounts/$CLOUDFLARE_ACCOUNT_ID/tokens/verify") ;;
+          esac
+          token_valid=false
+          for token_endpoint in "${token_endpoints[@]}"; do
+            if ! token_status=$(curl -sS -o "$token_verify" -w '%{http_code}' --max-time 25 \
+              -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+              "https://api.cloudflare.com/client/v4/$token_endpoint"); then
+              echo "::error::Cloudflare token verification request failed before reaching the API. Check runner network access and try again."
+              exit 1
+            fi
+            if [ "$token_status" = "000" ]; then
+              echo "::error::Cloudflare token verification request returned no HTTP response. Check runner network access and try again."
+              exit 1
+            fi
+            if [ "$token_status" = "200" ] && jq -e '.success == true and .result.status == "active"' "$token_verify" >/dev/null 2>&1; then
+              token_valid=true
+              break
+            fi
+          done
+          if [ "$token_valid" != true ]; then
+            echo "::error::Cloudflare token verification failed (HTTP $token_status). Check token type, account, permissions, and active status before updating CLOUDFLARE_API_TOKEN."
+            jq -r '.errors[]? | "Cloudflare error \(.code): \(.message)"' "$token_verify" || true
+            exit 1
+          fi
+
+          if ! pages_status=$(curl -sS -o "$pages_check" -w '%{http_code}' --max-time 25 \
+            -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/calllint-usage-report"); then
+            echo "::error::Cloudflare Pages project check could not reach the API. Check runner network access and try again."
+            exit 1
+          fi
+          if [ "$pages_status" = "000" ]; then
+            echo "::error::Cloudflare Pages project check returned no HTTP response. Check runner network access and try again."
+            exit 1
+          fi
+          if [ "$pages_status" != "200" ] || ! jq -e '.success == true' "$pages_check" >/dev/null 2>&1; then
+            echo "::error::CLOUDFLARE_API_TOKEN cannot read the calllint-usage-report Pages project (HTTP $pages_status). Grant Pages Read/Edit on this account, then update the GitHub Actions secret."
+            jq -r '.errors[]? | "Cloudflare error \(.code): \(.message)"' "$pages_check" || true
+            exit 1
+          fi
+          echo "✓ Cloudflare token verified and Pages project is readable; deploy may proceed."
+
+      # §29 now satisfied: Cloudflare Access is live (verified 2026-08-24), deploy
+      # the report to usage.calllint.com. The artifact upload stays (provides a
+      # downloadable copy for 14 days), and the deploy makes it reachable at the
+      # private host. Access gate confirmed by unauthenticated curl test.
+      - name: Deploy to usage.calllint.com (behind Cloudflare Access)
+        id: deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -uo pipefail
+          cd apps/usage-worker
+          # Tee, so the deployment URL can be read by the verification step below. That URL
+          # is the ONLY authoritative liveness signal available once the pages.dev subdomain
+          # is disabled: Access 302s before authenticating (measured 2026-08-26 — even a
+          # path that cannot exist gets the same 302), so the gated host cannot testify
+          # about its own origin, and a disabled subdomain leaves nothing else to ask.
+          pnpm exec wrangler pages deploy ../../dist/usage \
+            --project-name=calllint-usage-report \
+            --branch=main \
+            --commit-dirty=true 2>&1 | tee /tmp/deploy.log
+          status=${PIPESTATUS[0]}
+
+          # Judge the OUTPUT, not just the exit code. Asserted POSITIVELY: the success
+          # marker must be PRESENT. "no error appeared" is satisfied by empty output, which
+          # is exactly how this repo's guards have failed before.
+          if ! grep -q "Deployment complete" /tmp/deploy.log; then
+            echo "::error::wrangler did not report 'Deployment complete' — no deployment landed."
+            exit 1
+          fi
+          url=$(grep -oE 'https://[a-z0-9]+\.calllint-usage-report\.pages\.dev' /tmp/deploy.log | head -1)
+          echo "deployment_url=$url" >> "$GITHUB_OUTPUT"
+          echo "✓ deployed: ${url:-<url not parsed, but 'Deployment complete' was reported>}"
+          exit "$status"
+
+      # Verify that Access is actually enforcing — an unauthenticated request must
+      # land on the sign-in gate and must not leak report content. This guards
+      # against Access policy deletion or misconfiguration; without this step, the
+      # deploy would keep running even if the host became public.
+      - name: Verify Access gate is enforcing (unauthenticated probe)
+        env:
+          DEPLOYMENT_URL: ${{ steps.deploy.outputs.deployment_url }}
+        run: |
+          set -uo pipefail
+          HOST=https://usage.calllint.com/
+          ORIGIN=https://calllint-usage-report.pages.dev/
+          fail=0
+
+          # ── Why this probe was rewritten (2026-08-26) ───────────────────────────────────
+          # The original could not pass on a CORRECTLY configured host, in either spelling:
+          #   · without -L it read the 302's body — a 7-line stub whose only word is
+          #     "cloudflare" — and required "sign in", so the gate check always failed;
+          #   · with -L it landed on the Access login page, whose <title> renders the
+          #     APPLICATION NAME "CallLint Usage Report (Private)", tripping the leak check.
+          # And its four leak markers ("calllint usage report", "server details",
+          # "installation hashes", "npm downloads") match NOTHING in the real report, whose
+          # title is "CallLint Usage — private" and whose rows read "CLI package downloads".
+          # Measured 2026-08-26: 0/4 matched the generated report; 1/4 matched the Access
+          # page. The check was blind to a real leak and loud on the safe case — inverted.
+          # So: gate presence is now a REDIRECT fact (structural), and the leak markers are
+          # pinned to real report strings by report-leak-markers.invariants.test.ts.
+
+          # 1. Gate present? An unauthenticated GET must 302 to the Access login endpoint.
+          loc=$(curl -sSI --max-time 25 "$HOST" | tr -d '\r' | awk 'tolower($1)=="location:"{print $2; exit}')
+          case "$loc" in
+            *cloudflareaccess.com/cdn-cgi/access/login*)
+              echo "✓ gate: unauthenticated GET redirects to the Cloudflare Access sign-in endpoint" ;;
+            *)
+              echo "::error::Access gate NOT observed — no redirect to cloudflareaccess.com (got: ${loc:-<none>})"
+              fail=1 ;;
+          esac
+
+          # 2. No leak? The un-redirected response must carry no real report content. Markers
+          #    are report row labels, absent from any Access page.
+          curl -sS -o /tmp/gate-body.html --max-time 25 "$HOST" || true
+          if grep -qiE 'CLI package downloads|MCP servers observed|Recorded preflights' /tmp/gate-body.html; then
+            echo "::error::Access gate failed — unauthenticated request returned report content"
+            fail=1
+          else
+            echo "✓ leak: no report row labels in the unauthenticated response"
+          fi
+
+          # 3. Is anything actually SERVED behind the gate? THE CHECK WHOSE ABSENCE HID A
+          #    USER-VISIBLE 502 FOR AS LONG AS THE DEPLOY HAS EXISTED. Checks 1-2 are both
+          #    satisfied by a gate in front of NOTHING: Access authenticates, proxies to a
+          #    Pages project with zero deployments, and the operator gets 502 *after* signing
+          #    in — while this workflow stays green. "Gated" and "dead" must not look alike.
+          #
+          #    LIVENESS COMES FROM THE DEPLOY STEP, NOT FROM PROBING A HOSTNAME. Two measured
+          #    facts forced that (both 2026-08-26):
+          #      a) The gated host cannot testify about its own origin — Access 302s BEFORE
+          #         authenticating, identically for a path that cannot exist.
+          #      b) Probing $ORIGIN raced the alias: the deploy reported complete at
+          #         13:36:19.16 and this step read 522 half a second later, then 200 minutes
+          #         on. A retry would only trade a false red for a sleep that hides a truly
+          #         empty origin.
+          #    So `wrangler`'s own "Deployment complete" + deployment URL is the signal. It is
+          #    authoritative and immune to alias propagation.
+          #
+          #    THE DEPLOYMENT HOSTNAME PROPAGATES TOO (measured 2026-08-28, ADR 0092). This
+          #    block used to assert the opposite — "created by the deploy itself, so unlike the
+          #    alias it is not subject to alias propagation; a failure here is a real fault, not
+          #    a race" — and that claim is false. Run 33100499211 read HTTP 404 from
+          #    https://ceb7e7a0.calllint-usage-report.pages.dev 0.14s after wrangler printed
+          #    "Deployment complete", and reded. That exact URL was re-probed by hand the next
+          #    day: 301, x-calllint-report: present — identical to a passing run. The deployment
+          #    was live; the probe was early. 5 of the last 20 runs died this way, across BOTH
+          #    schedule and workflow_dispatch, so the trigger was never the variable.
+          #
+          #    SO: bounded retry on 000/404/522 and 301+report-absent (ADR 0101). This is not the
+          #    sleep (b) rejects. (b) is about $ORIGIN, where a retry can hide a permanently
+          #    empty project. Here the retry cannot hide anything:
+          #      · a deployment that never serves 404s for all 6 attempts and still sets fail=1
+          #        with the same message, so the guard's teeth are unchanged;
+          #      · HTTP 200 (entry did not run, U-1 reopened) and missing/unknown headers
+          #        still fail on the first read. A persistent 301+absent fails after the
+          #        same bounded window; only an observed 301+present can pass.
+          #    Run 41203355002 saw 301+absent, but its immutable deployment URL later
+          #    returned present. Worker routing can be ready before its asset lookup.
+          #    The earlier claim that 301+absent could not be transient was false.
+          #    The attempt count is printed on success: propagation getting slower is a fact the
+          #    log should carry, not smooth away.
+          #
+          #    ONE KNOWN LIMIT, stated rather than hidden: $DEPLOYMENT_URL is a per-deployment
+          #    hostname, so this proves THIS deployment serves — not that the production alias
+          #    does. Cloudflare offers no way to observe the gated custom domain without a
+          #    credential the pipeline deliberately does not hold
+          #    (artifacts/authority-distribution-closure/CLOUDFLARE_ACCESS_ACTION.md), so that
+          #    gap is accepted, not closed.
+          #
+          #    SINCE apps/usage-worker/src/pages-entry.js SHIPS (§29/U-1), this hostname 301s
+          #    instead of serving: it is a `*.pages.dev` name, and leaving the preview wildcard
+          #    open would have closed U-1 only on the production alias. A redirect alone proves
+          #    only that code RAN, so the entry attaches `x-calllint-report: present|absent`,
+          #    derived by asking the asset server for the document. Both are required below —
+          #    which makes this check STRONGER than the HTTP 200 it replaces, because a 301
+          #    with `absent` is exactly the gated-but-dead state that hid a user-visible 502.
+          #    A plain 200 here now means the entry did NOT run, i.e. U-1 is reopened on the
+          #    preview wildcard, so it is an error rather than the pass it used to be.
+          #
+          #    THE OLD `*)` BRANCH WAS A ::warning THAT TREATED ANY UNKNOWN CODE AS LIVE. It is
+          #    an error now, because "unknown" is the shape a real fault arrives in. Concretely:
+          #    enabling Pages → Settings → General → "Enable access policy" puts Access in front
+          #    of this preview hostname, so this read becomes a 302 and this step reds. That is
+          #    the intended outcome — a red saying "come look" beats a green that hides the fact
+          #    that liveness is no longer observable from here.
+          if [ -z "${DEPLOYMENT_URL:-}" ]; then
+            echo "::error::the deploy step published no deployment URL — nothing is known to be live."
+            fail=1
+          else
+            # Bounded retry on transport or asset absence. `attempt` is reported so a
+            # propagation delay that is creeping upward stays visible in the log.
+            attempts=6
+            delay=5
+            attempt=1
+            while : ; do
+              : > /tmp/deployment-head.txt
+              if ! dcode=$(curl -sS -D /tmp/deployment-head.txt -o /tmp/deployment-body.html \
+                -w '%{http_code}' --max-time 25 "$DEPLOYMENT_URL"); then
+                # curl already prints 000 on transport failure; appending another
+                # fallback would produce 000000 and bypass the retry condition.
+                dcode=000
+              fi
+              report=$(tr -d '\r' < /tmp/deployment-head.txt \
+                | awk 'tolower($1)=="x-calllint-report:"{print tolower($2); exit}')
+              # Deliberately an if-chain, NOT a second dcode case-statement. The verdict block
+              # below is anchored by tests/invariants/private-usage-deploy-gate.invariants.test.ts,
+              # which locates it by the FIRST occurrence of that construct in this file. A second
+              # one here captures the anchor and leaves three assertions reading THIS loop
+              # instead of the verdict — measured 2026-08-28, when the first draft of this retry
+              # did exactly that and turned two guards red. It is the same read-the-wrong-subject
+              # defect this change exists to fix, so: exactly one such construct in this file,
+              # and no spelling of it in prose either, since the anchor is a byte match.
+              #
+              # Not there YET, or not there AT ALL — indistinguishable on a single read, which
+              # is the whole defect. Give propagation a bounded window to prove which.
+              asset_pending=false
+              if [ "$dcode" = "301" ] && [ "$report" = "absent" ]; then
+                asset_pending=true
+              fi
+              if [ "$dcode" != "000" ] && [ "$dcode" != "404" ] && [ "$dcode" != "522" ] && [ "$asset_pending" != true ]; then
+                break
+              fi
+              if [ "$attempt" -ge "$attempts" ]; then
+                break
+              fi
+              echo "  … deployment URL not serving yet (HTTP $dcode, report ${report:-unobservable}), attempt $attempt/$attempts — retrying in ${delay}s"
+              attempt=$((attempt + 1))
+              sleep "$delay"
+            done
+            report=$(tr -d '\r' < /tmp/deployment-head.txt \
+              | awk 'tolower($1)=="x-calllint-report:"{print tolower($2); exit}')
+            if [ "$attempt" -gt 1 ]; then
+              echo "  (deployment URL answered on attempt $attempt of $attempts — propagation took ~$(( (attempt - 1) * delay ))s)"
+            fi
+            case "$dcode" in
+              301)
+                if [ "$report" = "present" ]; then
+                  echo "✓ origin: deployment live behind the canonical-host redirect (301, report present)"
+                elif [ "$report" = "absent" ]; then
+                  echo "::error::the canonical-host redirect is serving but NOTHING is behind it (301, report absent) — this is the gated-but-dead 502 state."
+                  fail=1
+                else
+                  echo "::error::301 from the deployment URL with no x-calllint-report header (got: ${report:-<none>}) — liveness is unobservable, so it is not assumed."
+                  fail=1
+                fi ;;
+              200)
+                echo "::error::the deployment URL served HTTP 200 — apps/usage-worker/src/pages-entry.js did not run, so §29/U-1 is reopened on the *.pages.dev preview wildcard."
+                fail=1 ;;
+              000|404|522)
+                # Reached only after the retry window above is exhausted, so propagation has
+                # been given its chance and this is the residue: wrangler said complete, and
+                # ~30s later the hostname it published still serves nothing.
+                echo "::error::the deployment URL from this run is not serving (HTTP $dcode) after $attempts attempts over ~$(( (attempts - 1) * delay ))s. wrangler reported success, so this is a genuine origin fault, not propagation."
+                fail=1 ;;
+              *)
+                echo "::error::deployment URL returned HTTP $dcode — expected a 301 from the canonical-host entry. Not assumed live."
+                fail=1 ;;
+            esac
+          fi
+
+          # 4. §29: the report must not be world-readable. Access binds to a HOSTNAME, so a
+          #    policy on the custom domain alone leaves the report public at pages.dev the
+          #    moment a deploy lands — measured 2026-08-26: 200, 2666 bytes, all three row
+          #    labels present, and NO x-robots-tag (that header ships on preview hostnames
+          #    only), so the in-page noindex meta is the sole crawler backstop there.
+          #
+          #    REMEDIATED IN-REPO since apps/usage-worker/src/pages-entry.js ships as the
+          #    deployment's `_worker.js`: this hostname now 301s to the gated custom domain and
+          #    serves the report to nobody. That was chosen over the two dashboard options
+          #    (an account-level Bulk Redirect, or a second Access application on *.pages.dev)
+          #    because both are ACCOUNT-level objects and this pipeline deliberately holds no
+          #    account-level credential. Either can still be added at the edge; they short-
+          #    circuit ahead of this and make the entry a second layer.
+          #
+          #    THIS CHECK OBJECTS ONLY TO CONTENT, never to absence. Cloudflare provides no
+          #    way to delete a project's pages.dev hostname (verified against the Pages docs
+          #    2026-08-26), so this hostname keeps resolving under every remediation and
+          #    answers with a redirect or a challenge rather than the report. Reading any of
+          #    that as "no live deployment" — which this probe did until 2026-08-26 — reports a
+          #    CORRECT configuration as the very 502 it exists to catch. Hence liveness moved
+          #    to check 3, and every non-content response below is a pass.
+          ocode=$(curl -sS -o /tmp/origin-body.html -w '%{http_code}' --max-time 25 "$ORIGIN" || echo 000)
+          if grep -qiE 'CLI package downloads|MCP servers observed|Recorded preflights' /tmp/origin-body.html; then
+            # Not a secret leak (no credentials, no raw IDs — those never leave the Worker),
+            # but §29 makes "public" the violation, so this is an error, not a warning.
+            echo "::error::$ORIGIN serves report content UNGATED (HTTP $ocode) — Access covers the custom domain only."
+            echo "::error::This should be closed by apps/usage-worker/src/pages-entry.js shipping as _worker.js — content here means the entry did not run. Check that dist/usage/_worker.js was in the deploy (the generator validates it before writing) and that the project is in Pages ADVANCED mode. Cloudflare has NO switch to delete this hostname (verified against the Pages docs 2026-08-26); the edge alternatives are an account-level Bulk Redirect to https://usage.calllint.com/ or a second Access application on *.pages.dev. Pages → Settings → General → 'Enable access policy' does NOT cover this hostname — it protects preview deployments only."
+            fail=1
+          elif [ "$ocode" = "000" ]; then
+            echo "✓ §29: $ORIGIN does not resolve or refused the connection — no content exposed"
+          else
+            echo "✓ §29: $ORIGIN serves no report content (HTTP $ocode)"
+          fi
+
+          [ "$fail" = 0 ] || exit 1
+          echo "✓ Access gate confirmed — gated, no content leaked, and a live deployment behind it"
+
       - name: Summarize the run
         run: |
           {
             echo "### Private usage report"
             echo
-            echo "Built as an artifact (\`usage-report\`). **Not deployed, not committed** — new18 §28/§29."
+            echo "Built as an artifact (\`usage-report\`) and deployed to the Access-gated host."
+            echo "**Never committed** — new18 §28."
+            echo "Data sources: **${{ steps.generate.outputs.source_status }}**. See the source table from the generator above."
             echo
-            echo "Download it from this run's Artifacts section. Any metric shown as an em dash means"
-            echo "that source could not be read; it does **not** mean the figure is zero (§25)."
+            echo "- Artifact: this run's Artifacts section (14-day retention)"
+            echo "- Private host: https://usage.calllint.com (Cloudflare Access, single-email policy)"
+            echo
+            echo "Any metric shown as an em dash means that source could not be read; it does"
+            echo "**not** mean the figure is zero (§25)."
           } >> "$GITHUB_STEP_SUMMARY"
